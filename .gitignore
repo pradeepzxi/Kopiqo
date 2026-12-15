@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-server/
+.env
+server/data/*.db
+server/data/*.db-*
+server/storage/private/
+*.local
