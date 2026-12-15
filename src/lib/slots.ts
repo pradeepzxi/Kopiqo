@@ -42,6 +42,25 @@ export function formatTime24To12(time24: string): string {
   return `${String(hours12).padStart(2, '0')}:${String(minutes).padStart(2, '0')} ${period}`;
 }
 
+function getCampusHoursAndMinutes(now: Date): { hours: number; minutes: number } {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const hours = Number(parts.find((p) => p.type === 'hour')?.value);
+    const minutes = Number(parts.find((p) => p.type === 'minute')?.value);
+    if (!Number.isNaN(hours) && !Number.isNaN(minutes)) {
+      return { hours, minutes };
+    }
+  } catch {
+    // Fallback to local runtime clock
+  }
+  return { hours: now.getHours(), minutes: now.getMinutes() };
+}
+
 export function getMinutesUntilCutoff(cutoffTime: string, now = new Date()): number | null {
   const match = /^(\d{1,2}):(\d{2})$/.exec(cutoffTime.trim());
   if (!match) return null;
@@ -58,7 +77,8 @@ export function getMinutesUntilCutoff(cutoffTime: string, now = new Date()): num
     return null;
   }
 
-  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const { hours, minutes } = getCampusHoursAndMinutes(now);
+  const nowMinutes = hours * 60 + minutes;
   const targetMinutes = cutoffHours * 60 + cutoffMinutes;
   return targetMinutes - nowMinutes;
 }
