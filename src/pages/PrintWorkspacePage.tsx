@@ -233,7 +233,7 @@ export function PrintWorkspacePage({
     setIsProcessingProof(true);
     try {
       const processed = await processPaymentScreenshot(file);
-      setProofFile(file);
+      setProofFile(processed.uploadFile);
       setProofPreviewUrl(processed.dataUrl);
     } catch (err) {
       setProofError(

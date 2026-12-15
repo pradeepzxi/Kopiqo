@@ -18,6 +18,7 @@ export interface ProcessedImage {
   fileSizeBytes: number;
   mimeType: string;
   dataUrl: string;
+  uploadFile: File;
 }
 
 function readAsDataUrl(file: File): Promise<string> {
@@ -79,17 +80,31 @@ export async function processPaymentScreenshot(file: File): Promise<ProcessedIma
       fileSizeBytes: file.size,
       mimeType: file.type,
       dataUrl: rawDataUrl,
+      uploadFile: file,
     };
   }
 
   ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
   const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.82);
 
+  // Convert large mobile screenshots (> 500 KB) to a smaller compressed JPEG File
+  let uploadFile = file;
+  if (file.size > 500 * 1024) {
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.82)
+    );
+    if (blob && blob.size < file.size) {
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'payment-proof';
+      uploadFile = new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+    }
+  }
+
   return {
-    fileName: file.name,
-    fileSizeBytes: file.size,
-    mimeType: 'image/jpeg',
+    fileName: uploadFile.name,
+    fileSizeBytes: uploadFile.size,
+    mimeType: uploadFile.type || 'image/jpeg',
     dataUrl: compressedDataUrl,
+    uploadFile,
   };
 }
 
@@ -119,6 +134,7 @@ export async function processQrImageUpload(file: File): Promise<ProcessedImage> 
       fileSizeBytes: file.size,
       mimeType: 'image/svg+xml',
       dataUrl: rawDataUrl,
+      uploadFile: file,
     };
   }
 
@@ -143,6 +159,7 @@ export async function processQrImageUpload(file: File): Promise<ProcessedImage> 
       fileSizeBytes: file.size,
       mimeType: mime,
       dataUrl: rawDataUrl,
+      uploadFile: file,
     };
   }
 
@@ -155,5 +172,6 @@ export async function processQrImageUpload(file: File): Promise<ProcessedImage> 
     fileSizeBytes: file.size,
     mimeType: 'image/png',
     dataUrl: pngDataUrl,
+    uploadFile: file,
   };
 }
