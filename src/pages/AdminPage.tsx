@@ -13,6 +13,8 @@ import { OrderQueuePanel } from '../components/admin/OrderQueuePanel';
 import { PricingConfigPanel } from '../components/admin/PricingConfigPanel';
 import { SlotSchedulePanel } from '../components/admin/SlotSchedulePanel';
 import {
+  cleanupFulfilledOrderFiles,
+  cleanupSingleOrderFiles,
   clearAdminOrders,
   deleteAdminPaymentQr,
   deleteAdminSlot,
@@ -212,6 +214,10 @@ export function AdminPage({
                 await updateAdminOrderStatus(orderId, status, adminNote);
                 await Promise.all([loadAuthenticatedOrders(), onRefreshPublic()]);
               }}
+              onCleanupOrder={async (orderId: string) => {
+                await cleanupSingleOrderFiles(orderId);
+                await loadAuthenticatedOrders();
+              }}
             />
           )}
 
@@ -260,6 +266,14 @@ export function AdminPage({
               orders={orders}
               adminUsername={adminUsername}
               persistence={persistence}
+              onCleanupFiles={async (olderThanHours, includeRejected) => {
+                const res = await cleanupFulfilledOrderFiles(
+                  olderThanHours,
+                  includeRejected
+                );
+                await loadAuthenticatedOrders();
+                return res;
+              }}
               onClearAllOrders={async () => {
                 await clearAdminOrders();
                 await Promise.all([loadAuthenticatedOrders(), onRefreshPublic()]);

@@ -98,6 +98,8 @@ export interface OrderPdfSnapshot {
   spec: PrintSpec;
   printCost: number;
   bindingCost: number;
+  storageBucket?: string;
+  storagePath?: string;
 }
 
 export interface BillLineItem {
@@ -134,6 +136,8 @@ export interface PaymentProofRecord {
   fileSizeBytes: number;
   mimeType: string;
   dataUrl: string;
+  storageBucket?: string;
+  storagePath?: string;
   utrReference?: string;
   uploadedAt: string;
 }
@@ -160,6 +164,8 @@ export interface PrintOrder {
   disclaimerAccepted: boolean;
   status: OrderStatus;
   adminNote?: string;
+  filesCleanedAt?: string;
+  pdfViewUrls?: Record<string, string>;
   pdfDownloadUrls?: Record<string, string>;
 }
 

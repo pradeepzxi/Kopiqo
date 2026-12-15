@@ -52,8 +52,8 @@ export async function processPaymentScreenshot(file: File): Promise<ProcessedIma
     throw new Error('Uploaded image file is empty.');
   }
 
-  if (file.size > 10 * 1024 * 1024) {
-    throw new Error('Screenshot file is too large (max 10 MB).');
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error('Screenshot file is too large (max 8 MB).');
   }
 
   const rawDataUrl = await readAsDataUrl(file);

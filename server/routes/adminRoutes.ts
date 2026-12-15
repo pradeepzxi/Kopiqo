@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import JSZip from 'jszip';
 import multer from 'multer';
 import type {
   DeliverySlot,
@@ -9,7 +10,9 @@ import type {
 import { SERVER_CONFIG, isAdminAuthConfigured } from '../config.js';
 import {
   DEFAULT_SERVER_PRICING,
+  cleanupFulfilledOrderFilesInDb,
   clearAllOrdersInDb,
+  createSignedPrivateFileUrl,
   deletePrivateFile,
   deleteSlotInDb,
   getAllOrdersFromDb,
@@ -25,7 +28,11 @@ import {
   updateOrderStatusInDb,
   upsertSlotInDb,
 } from '../db.js';
-import { MAX_IMAGE_BYTES, validateRasterImageBuffer } from '../fileSecurity.js';
+import {
+  MAX_IMAGE_BYTES,
+  sanitizeFileName,
+  validateRasterImageBuffer,
+} from '../fileSecurity.js';
 import {
   authenticateAdminCredentials,
   checkLoginRateLimit,
@@ -147,6 +154,128 @@ router.get('/orders', async (_req: Request, res: Response, next: NextFunction) =
   }
 });
 
+router.get(
+  '/orders/batch-download',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const slotId = String(req.query.slotId || 'ALL');
+      const statusFilter = String(req.query.status || 'Verified & Printing');
+
+      const allOrders = await getAllOrdersFromDb();
+      const matchingOrders = allOrders.filter((order) => {
+        if (order.filesCleanedAt || order.fileStorage.length === 0) return false;
+        if (slotId !== 'ALL' && order.slotId !== slotId) return false;
+        if (statusFilter !== 'ALL' && order.status !== statusFilter) return false;
+        return true;
+      });
+
+      if (matchingOrders.length === 0) {
+        res.status(404).json({
+          error:
+            'No printable PDF files found for the selected slot and verification status.',
+        });
+        return;
+      }
+
+      const zip = new JSZip();
+      const manifestLines: string[] = [
+        'KOPIQO PRINT BATCH MANIFEST',
+        `Generated: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`,
+        `Slot Filter: ${slotId} | Status Filter: ${statusFilter}`,
+        `Total Orders: ${matchingOrders.length}`,
+        '------------------------------------------------------------------------',
+        '',
+      ];
+
+      for (const order of matchingOrders) {
+        manifestLines.push(
+          `[${order.referenceId}] ${order.studentName} (${order.phone}) | ${order.dropType}: ${order.dropLocation}`
+        );
+        manifestLines.push(
+          `  Slot: ${order.slotLabelSnapshot} (${order.slotWindowSnapshot}) | Status: ${order.status}`
+        );
+        if (order.deliveryNote) {
+          manifestLines.push(`  Note: ${order.deliveryNote}`);
+        }
+
+        const safeStudent = sanitizeFileName(order.studentName, 'Student');
+        for (const pdfSnap of order.files) {
+          const meta = order.fileStorage.find((m) => m.fileId === pdfSnap.id);
+          if (!meta) continue;
+
+          try {
+            const bytes = await readPrivateFile('pdfs', meta.storageKey);
+            const modeTag = pdfSnap.spec.colorMode === 'bw' ? 'BW' : 'COLOR';
+            const sidesTag =
+              pdfSnap.spec.sides === 'duplex' ? 'DUPLEX' : 'SIMPLEX';
+            const entryName = `${order.referenceId}_${safeStudent}_${pdfSnap.spec.copies}x_${modeTag}_${sidesTag}_${meta.sanitizedName}`;
+            zip.file(entryName, bytes);
+
+            manifestLines.push(
+              `  - ${entryName} | ${pdfSnap.pageCount}p (${pdfSnap.sheetsPerCopy} sh/copy x ${pdfSnap.spec.copies}) | ${pdfSnap.spec.paperSize} | Binding: ${pdfSnap.spec.binding}`
+            );
+          } catch {
+            manifestLines.push(
+              `  - [MISSING IN STORAGE] ${pdfSnap.fileName}`
+            );
+          }
+        }
+        manifestLines.push('');
+      }
+
+      zip.file('00_PRINT_MANIFEST.txt', manifestLines.join('\n'));
+      const zipBuffer = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+
+      const safeSlotTag = sanitizeFileName(slotId, 'batch');
+      const dateTag = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="kopiqo-print-batch-${safeSlotTag}-${dateTag}.zip"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(zipBuffer);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/cleanup',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const olderThanHours = Number(req.body?.olderThanHours ?? 0);
+      const includeRejected = req.body?.includeRejected !== false;
+      const result = await cleanupFulfilledOrderFilesInDb({
+        olderThanHours: Number.isFinite(olderThanHours) ? olderThanHours : 0,
+        includeRejected,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
+  '/orders/:orderId/cleanup',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await cleanupFulfilledOrderFilesInDb({
+        orderId: String(req.params.orderId || ''),
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 router.patch(
   '/orders/:orderId/status',
   async (req: Request, res: Response, next: NextFunction) => {
@@ -194,8 +323,24 @@ router.get('/orders/:orderId/proof', async (req: Request, res: Response) => {
     res.status(404).json({ error: 'Order not found.' });
     return;
   }
+  if (!order.proofStorageKey) {
+    res.status(404).json({ error: 'Payment proof was already cleaned up.' });
+    return;
+  }
 
   try {
+    if (req.query.signed === '1') {
+      const signed = await createSignedPrivateFileUrl(
+        'proofs',
+        order.proofStorageKey,
+        120
+      );
+      if (signed) {
+        res.json({ signedUrl: signed });
+        return;
+      }
+    }
+
     const bytes = await readPrivateFile('proofs', order.proofStorageKey);
     res.setHeader('Content-Type', order.proofMimeType);
     res.setHeader('Cache-Control', 'no-store');
@@ -218,16 +363,35 @@ router.get(
     const fileId = String(req.params.fileId || '');
     const meta = order.fileStorage.find((f) => f.fileId === fileId);
     if (!meta) {
-      res.status(404).json({ error: 'PDF file not found on order.' });
+      res.status(404).json({
+        error: order.filesCleanedAt
+          ? 'PDF files for this fulfilled order were cleaned up.'
+          : 'PDF file not found on order.',
+      });
       return;
     }
 
+    const disposition =
+      req.query.disposition === 'inline' ? 'inline' : 'attachment';
+
     try {
+      if (req.query.signed === '1') {
+        const signed = await createSignedPrivateFileUrl(
+          'pdfs',
+          meta.storageKey,
+          120
+        );
+        if (signed) {
+          res.json({ signedUrl: signed });
+          return;
+        }
+      }
+
       const bytes = await readPrivateFile('pdfs', meta.storageKey);
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${meta.sanitizedName}"`
+        `${disposition}; filename="${meta.sanitizedName}"`
       );
       res.setHeader('Cache-Control', 'no-store');
       res.send(bytes);

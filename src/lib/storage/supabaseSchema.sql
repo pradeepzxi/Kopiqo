@@ -70,6 +70,7 @@ create table if not exists public.print_orders (
     )
   ),
   admin_note text,
+  files_cleaned_at timestamptz,
   student_access_token_hash text not null
 );
 

@@ -104,6 +104,7 @@ export interface StoredOrderRow {
   disclaimerAccepted: boolean;
   status: OrderStatus;
   adminNote?: string;
+  filesCleanedAt?: string;
   studentAccessTokenHash: string;
 }
 
@@ -137,6 +138,10 @@ const SUPABASE_BUCKETS: Record<PrivateBucketKind, string> = {
   proofs: 'payment-proofs',
   qr: 'payment-qr',
 };
+
+export function getPrivateBucketName(kind: PrivateBucketKind): string {
+  return isSupabaseConfigured() ? SUPABASE_BUCKETS[kind] : `private/${kind}`;
+}
 
 export function getPersistenceInfo(): {
   mode: 'supabase' | 'local-file' | 'ephemeral-tmp';
@@ -391,6 +396,9 @@ function mapSupabaseOrderRow(row: Record<string, unknown>): StoredOrderRow {
     disclaimerAccepted: Boolean(row.disclaimer_accepted),
     status: String(row.status) as OrderStatus,
     adminNote: row.admin_note ? String(row.admin_note) : undefined,
+    filesCleanedAt: row.files_cleaned_at
+      ? String(row.files_cleaned_at)
+      : undefined,
     studentAccessTokenHash: String(row.student_access_token_hash),
   };
 }
@@ -655,6 +663,7 @@ export async function insertOrderInDb(order: StoredOrderRow): Promise<void> {
       disclaimer_accepted: order.disclaimerAccepted,
       status: order.status,
       admin_note: order.adminNote ?? null,
+      files_cleaned_at: order.filesCleanedAt ?? null,
       student_access_token_hash: order.studentAccessTokenHash,
     }),
   });
@@ -713,6 +722,107 @@ export async function clearAllOrdersInDb(): Promise<void> {
   }
 
   await supabaseRest('print_orders?id=neq.__none__', { method: 'DELETE' });
+}
+
+export interface CleanupFilesOptions {
+  olderThanHours?: number;
+  includeRejected?: boolean;
+  orderId?: string;
+}
+
+export interface CleanupFilesResult {
+  cleanedOrders: number;
+  deletedFiles: number;
+  freedBytes: number;
+}
+
+/**
+ * Deletes binary PDFs and payment screenshots from storage for fulfilled (Delivered / Rejected)
+ * orders while keeping order financial/history records intact.
+ */
+export async function cleanupFulfilledOrderFilesInDb(
+  options: CleanupFilesOptions = {}
+): Promise<CleanupFilesResult> {
+  const olderThanHours = Math.max(0, options.olderThanHours ?? 0);
+  const includeRejected = options.includeRejected ?? true;
+  const cutoffMs = Date.now() - olderThanHours * 60 * 60 * 1000;
+
+  const orders = options.orderId
+    ? (() => {
+        return getOrderByIdFromDb(options.orderId).then((o) => (o ? [o] : []));
+      })()
+    : getAllOrdersFromDb();
+
+  const candidates = (await orders).filter((order) => {
+    if (order.filesCleanedAt) return false;
+    const hasFiles =
+      order.fileStorage.length > 0 || Boolean(order.proofStorageKey);
+    if (!hasFiles) return false;
+
+    if (options.orderId) return true;
+
+    const isEligibleStatus =
+      order.status === 'Delivered' ||
+      (includeRejected && order.status === 'Rejected - Fake/Invalid Proof');
+    if (!isEligibleStatus) return false;
+
+    const referenceTime = new Date(order.updatedAt || order.createdAt).getTime();
+    return referenceTime <= cutoffMs;
+  });
+
+  if (candidates.length === 0) {
+    return { cleanedOrders: 0, deletedFiles: 0, freedBytes: 0 };
+  }
+
+  let deletedFiles = 0;
+  let freedBytes = 0;
+  const cleanedIds = new Set<string>();
+  const nowIso = new Date().toISOString();
+
+  for (const order of candidates) {
+    for (const meta of order.fileStorage) {
+      await deletePrivateFile('pdfs', meta.storageKey);
+      deletedFiles += 1;
+      freedBytes += meta.sizeBytes || 0;
+    }
+    if (order.proofStorageKey) {
+      await deletePrivateFile('proofs', order.proofStorageKey);
+      deletedFiles += 1;
+      freedBytes += order.proofSizeBytes || 0;
+    }
+    cleanedIds.add(order.id);
+  }
+
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      for (const order of state.orders) {
+        if (!cleanedIds.has(order.id)) continue;
+        order.fileStorage = [];
+        order.proofStorageKey = '';
+        order.filesCleanedAt = nowIso;
+        order.updatedAt = nowIso;
+      }
+    });
+  } else {
+    for (const id of cleanedIds) {
+      await supabaseRest(`print_orders?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          file_storage_json: [],
+          proof_storage_key: '',
+          files_cleaned_at: nowIso,
+          updated_at: nowIso,
+        }),
+      });
+    }
+  }
+
+  return {
+    cleanedOrders: cleanedIds.size,
+    deletedFiles,
+    freedBytes,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -813,6 +923,37 @@ export async function deletePrivateFile(
       },
     }
   ).catch(() => undefined);
+}
+
+/**
+ * Generates a short-lived signed URL when backed by Supabase Storage.
+ * Returns null in local/disk mode so caller falls back to authenticated streaming.
+ */
+export async function createSignedPrivateFileUrl(
+  kind: PrivateBucketKind,
+  storageKey: string,
+  expiresInSeconds = 120
+): Promise<string | null> {
+  if (!isSupabaseConfigured() || !storageKey) return null;
+
+  const bucket = SUPABASE_BUCKETS[kind];
+  const res = await fetch(
+    `${SERVER_CONFIG.supabaseUrl}/storage/v1/object/sign/${bucket}/${encodeURIComponent(
+      storageKey
+    )}`,
+    {
+      method: 'POST',
+      headers: supabaseHeaders(),
+      body: JSON.stringify({ expiresIn: expiresInSeconds }),
+    }
+  );
+  if (!res.ok) return null;
+  const data = (await res.json()) as { signedURL?: string; signedUrl?: string };
+  const pathPart = data.signedURL || data.signedUrl;
+  if (!pathPart) return null;
+  return pathPart.startsWith('http')
+    ? pathPart
+    : `${SERVER_CONFIG.supabaseUrl}/storage/v1${pathPart}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -946,14 +1087,18 @@ export async function clearRateLimitRecords(rateKeys: string[]): Promise<void> {
   }
 }
 
-export function toAdminOrderDto(order: StoredOrderRow): PrintOrder & {
-  pdfDownloadUrls: Record<string, string>;
-} {
+export function toAdminOrderDto(order: StoredOrderRow): PrintOrder {
+  const pdfViewUrls: Record<string, string> = {};
   const pdfDownloadUrls: Record<string, string> = {};
-  for (const meta of order.fileStorage) {
-    pdfDownloadUrls[meta.fileId] = `/api/admin/orders/${encodeURIComponent(
-      order.id
-    )}/pdfs/${encodeURIComponent(meta.fileId)}`;
+
+  if (!order.filesCleanedAt) {
+    for (const meta of order.fileStorage) {
+      const base = `/api/admin/orders/${encodeURIComponent(
+        order.id
+      )}/pdfs/${encodeURIComponent(meta.fileId)}`;
+      pdfViewUrls[meta.fileId] = `${base}?disposition=inline`;
+      pdfDownloadUrls[meta.fileId] = `${base}?disposition=attachment`;
+    }
   }
 
   return {
@@ -978,13 +1123,19 @@ export function toAdminOrderDto(order: StoredOrderRow): PrintOrder & {
       fileName: order.proofFileName,
       fileSizeBytes: order.proofSizeBytes,
       mimeType: order.proofMimeType,
-      dataUrl: `/api/admin/orders/${encodeURIComponent(order.id)}/proof`,
+      dataUrl: order.proofStorageKey
+        ? `/api/admin/orders/${encodeURIComponent(order.id)}/proof`
+        : '',
+      storageBucket: getPrivateBucketName('proofs'),
+      storagePath: order.proofStorageKey || undefined,
       utrReference: order.proofUtr,
       uploadedAt: order.createdAt,
     },
     disclaimerAccepted: order.disclaimerAccepted,
     status: order.status,
     adminNote: order.adminNote,
+    filesCleanedAt: order.filesCleanedAt,
+    pdfViewUrls,
     pdfDownloadUrls,
   };
 }

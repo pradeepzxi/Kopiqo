@@ -24,6 +24,7 @@ import {
   getOrderByIdFromDb,
   getPersistenceInfo,
   getPricingFromDb,
+  getPrivateBucketName,
   getSlotsFromDb,
   insertOrderInDb,
   readPrivateFile,
@@ -85,7 +86,7 @@ function toSafeStudentOrderDto(order: StoredOrderRow) {
     dropLocation: order.dropLocation,
     slotLabelSnapshot: order.slotLabelSnapshot,
     slotWindowSnapshot: order.slotWindowSnapshot,
-    files: order.files,
+    files: order.files.map(({ storageBucket: _b, storagePath: _p, ...rest }) => rest),
     totalPages: order.totalPages,
     totalSheets: order.totalSheets,
     bill: order.bill,
@@ -351,6 +352,7 @@ router.post(
 
       const savedKeys: Array<{ kind: 'pdfs' | 'proofs'; key: string }> = [];
       const fileStorage: StoredFileMeta[] = [];
+      const pdfBucket = getPrivateBucketName('pdfs');
 
       try {
         for (const pdf of validatedPdfs) {
@@ -364,6 +366,13 @@ router.post(
             sizeBytes: pdf.sizeBytes,
           });
         }
+
+        const storageById = new Map(fileStorage.map((m) => [m.fileId, m]));
+        const linkedFiles = serverBill.items.map((item) => ({
+          ...item,
+          storageBucket: pdfBucket,
+          storagePath: storageById.get(item.id)?.storageKey,
+        }));
 
         const proofKey = `${orderId}_proof.${validatedProof.ext}`;
         await savePrivateFile(
@@ -388,7 +397,7 @@ router.post(
           slotLabelSnapshot: targetSlot.label,
           slotWindowSnapshot: targetSlot.deliveryWindow,
           specMode,
-          files: serverBill.items,
+          files: linkedFiles,
           fileStorage,
           totalPages: serverBill.totalSourcePages,
           totalSheets: serverBill.totalSheetsUsed,

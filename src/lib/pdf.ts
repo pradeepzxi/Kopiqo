@@ -28,12 +28,12 @@ export async function parsePdfFile(file: File): Promise<ParsedPdfResult> {
     throw new Error('File is empty (0 bytes).');
   }
 
-  if (file.size > 60 * 1024 * 1024) {
-    throw new Error('File exceeds the 60 MB single-PDF limit.');
+  if (file.size > 25 * 1024 * 1024) {
+    throw new Error('File exceeds the 25 MB single-PDF limit.');
   }
 
   const buffer = await file.arrayBuffer();
-  const headerBytes = new Uint8Array(buffer.slice(0, 8));
+  const headerBytes = new Uint8Array(buffer.slice(0, Math.min(1024, buffer.byteLength)));
   const headerAscii = String.fromCharCode(...headerBytes);
 
   if (!headerAscii.includes('%PDF-')) {

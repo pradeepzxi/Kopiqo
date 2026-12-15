@@ -25,6 +25,14 @@ export interface TrackedTokenEntry {
 const TRACKED_ORDERS_KEY = 'kopiqo:v1:tracked_orders';
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
+  if (res.status === 413) {
+    const err = new Error(
+      'Total upload size exceeds server limit. Please split large PDFs across separate orders.'
+    ) as Error & { status?: number };
+    err.status = 413;
+    throw err;
+  }
+
   const text = await res.text();
   let data: unknown = {};
   try {
@@ -214,6 +222,43 @@ export async function clearAdminOrders(): Promise<void> {
     credentials: 'same-origin',
   });
   await parseJsonOrThrow<{ orders: PrintOrder[] }>(res);
+}
+
+export function getBatchDownloadUrl(slotId: string, status: string): string {
+  const params = new URLSearchParams({ slotId, status });
+  return `/api/admin/orders/batch-download?${params.toString()}`;
+}
+
+export interface CleanupFilesResponse {
+  cleanedOrders: number;
+  deletedFiles: number;
+  freedBytes: number;
+}
+
+export async function cleanupFulfilledOrderFiles(
+  olderThanHours: number,
+  includeRejected = true
+): Promise<CleanupFilesResponse> {
+  const res = await fetch('/api/admin/cleanup', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ olderThanHours, includeRejected }),
+  });
+  return parseJsonOrThrow<CleanupFilesResponse>(res);
+}
+
+export async function cleanupSingleOrderFiles(
+  orderId: string
+): Promise<CleanupFilesResponse> {
+  const res = await fetch(
+    `/api/admin/orders/${encodeURIComponent(orderId)}/cleanup`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+    }
+  );
+  return parseJsonOrThrow<CleanupFilesResponse>(res);
 }
 
 export async function saveAdminPricing(
