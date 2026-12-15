@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -183,8 +184,7 @@ async function ensureLocalDirs(): Promise<void> {
   });
 }
 
-async function readJsonState(): Promise<JsonStoreState> {
-  await ensureLocalDirs();
+async function readJsonStateUnlocked(): Promise<JsonStoreState | null> {
   try {
     const raw = await fs.readFile(storeFilePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<JsonStoreState>;
@@ -200,24 +200,48 @@ async function readJsonState(): Promise<JsonStoreState> {
       rateLimits: parsed.rateLimits ?? {},
     };
   } catch {
+    return null;
+  }
+}
+
+async function ensureInitializedJsonState(): Promise<JsonStoreState> {
+  const run = writeChain.then(async () => {
+    await ensureLocalDirs();
+    const existing = await readJsonStateUnlocked();
+    if (existing) return existing;
     const initial = createInitialJsonState();
     await writeJsonStateDirect(initial);
     return initial;
-  }
+  });
+  writeChain = run.catch(() => undefined);
+  return run;
+}
+
+async function readJsonState(): Promise<JsonStoreState> {
+  await ensureLocalDirs();
+  const existing = await readJsonStateUnlocked();
+  if (existing) return existing;
+  return ensureInitializedJsonState();
 }
 
 async function writeJsonStateDirect(state: JsonStoreState): Promise<void> {
   await ensureLocalDirs();
-  const tmpFile = `${storeFilePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpFile = `${storeFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
   await fs.writeFile(tmpFile, JSON.stringify(state, null, 2), 'utf8');
-  await fs.rename(tmpFile, storeFilePath);
+  try {
+    await fs.rename(tmpFile, storeFilePath);
+  } catch (err) {
+    await fs.unlink(tmpFile).catch(() => undefined);
+    throw err;
+  }
 }
 
 function mutateJsonState<T>(
   mutator: (state: JsonStoreState) => T | Promise<T>
 ): Promise<T> {
   const next = writeChain.then(async () => {
-    const state = await readJsonState();
+    await ensureLocalDirs();
+    const state = (await readJsonStateUnlocked()) ?? createInitialJsonState();
     const result = await mutator(state);
     await writeJsonStateDirect(state);
     return result;
