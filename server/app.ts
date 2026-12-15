@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
-import { SERVER_CONFIG } from './config';
-import adminRoutes from './routes/adminRoutes';
-import publicRoutes from './routes/publicRoutes';
-import { securityHeadersMiddleware } from './security';
+import { SERVER_CONFIG } from './config.js';
+import adminRoutes from './routes/adminRoutes.js';
+import publicRoutes from './routes/publicRoutes.js';
+import { securityHeadersMiddleware } from './security.js';
 
 export function createApiApp(): express.Express {
   const app = express();

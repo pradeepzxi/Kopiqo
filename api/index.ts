@@ -1,8 +1,5 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createApiApp } from '../server/app';
+import { createApiApp } from '../server/app.js';
 
 const app = createApiApp();
 
-export default function handler(req: IncomingMessage, res: ServerResponse) {
-  return app(req, res);
-}
+export default app;

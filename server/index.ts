@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createApiApp } from './app';
-import { SERVER_CONFIG, isAdminAuthConfigured } from './config';
-import { getPersistenceInfo } from './db';
+import { createApiApp } from './app.js';
+import { SERVER_CONFIG, isAdminAuthConfigured } from './config.js';
+import { getPersistenceInfo } from './db.js';
 
 const app = createApiApp();
 const distDir = path.resolve(process.cwd(), 'dist');

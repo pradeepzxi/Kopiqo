@@ -5,7 +5,7 @@ import type {
   PrintOrder,
   SlotAvailabilityState,
   SlotPeriod,
-} from '../types/kopiqo';
+} from '../types/kopiqo.js';
 
 export function inferSlotPeriod(cutoffTime: string, label = ''): SlotPeriod {
   const match = /^(\d{1,2}):(\d{2})$/.exec(cutoffTime.trim());

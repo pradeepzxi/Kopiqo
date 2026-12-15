@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
-import { calculateOrderBill } from '../../src/lib/pricing';
+import { calculateOrderBill } from '../../src/lib/pricing.js';
 import {
   evaluateSlot,
   isSlotCompatibleWithDropType,
-} from '../../src/lib/slots';
+} from '../../src/lib/slots.js';
 import type {
   BindingType,
   ColorMode,
@@ -14,8 +14,8 @@ import type {
   PrintSides,
   PrintSpec,
   UploadedPdfFile,
-} from '../../src/types/kopiqo';
-import { hashSha256 } from '../config';
+} from '../../src/types/kopiqo.js';
+import { hashSha256 } from '../config.js';
 import {
   type StoredFileMeta,
   type StoredOrderRow,
@@ -28,13 +28,13 @@ import {
   insertOrderInDb,
   readPrivateFile,
   savePrivateFile,
-} from '../db';
+} from '../db.js';
 import {
   MAX_PDF_BYTES,
   MAX_PDF_COUNT,
   validatePdfBuffer,
   validateRasterImageBuffer,
-} from '../fileSecurity';
+} from '../fileSecurity.js';
 
 const router = express.Router();
 

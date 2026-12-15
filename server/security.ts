@@ -5,7 +5,7 @@ import {
   hashSessionToken,
   isAdminAuthConfigured,
   verifyScryptPassword,
-} from './config';
+} from './config.js';
 import {
   clearRateLimitRecords,
   deleteAdminSessionFromDb,
@@ -13,7 +13,7 @@ import {
   getRateLimitRecord,
   saveAdminSessionInDb,
   upsertRateLimitRecord,
-} from './db';
+} from './db.js';
 
 export interface AuthenticatedAdmin {
   username: string;

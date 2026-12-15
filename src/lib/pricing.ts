@@ -6,7 +6,7 @@ import type {
   PricingConfig,
   PrintSpec,
   UploadedPdfFile,
-} from '../types/kopiqo';
+} from '../types/kopiqo.js';
 
 export const BINDING_LABELS: Record<BindingType, string> = {
   none: 'Loose Sheets',

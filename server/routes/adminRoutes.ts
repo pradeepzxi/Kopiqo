@@ -5,8 +5,8 @@ import type {
   DeliverySlot,
   OrderStatus,
   PricingConfig,
-} from '../../src/types/kopiqo';
-import { SERVER_CONFIG, isAdminAuthConfigured } from '../config';
+} from '../../src/types/kopiqo.js';
+import { SERVER_CONFIG, isAdminAuthConfigured } from '../config.js';
 import {
   DEFAULT_SERVER_PRICING,
   clearAllOrdersInDb,
@@ -24,8 +24,8 @@ import {
   toAdminOrderDto,
   updateOrderStatusInDb,
   upsertSlotInDb,
-} from '../db';
-import { MAX_IMAGE_BYTES, validateRasterImageBuffer } from '../fileSecurity';
+} from '../db.js';
+import { MAX_IMAGE_BYTES, validateRasterImageBuffer } from '../fileSecurity.js';
 import {
   authenticateAdminCredentials,
   checkLoginRateLimit,
@@ -37,7 +37,7 @@ import {
   getCookieToken,
   recordFailedLoginAttempt,
   requireAdminAuth,
-} from '../security';
+} from '../security.js';
 
 const router = express.Router();
 

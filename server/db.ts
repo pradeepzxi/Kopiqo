@@ -8,9 +8,9 @@ import type {
   OrderStatus,
   PricingConfig,
   PrintOrder,
-} from '../src/types/kopiqo';
-import { SERVER_CONFIG, isSupabaseConfigured } from './config';
-import { safeResolvePrivatePath } from './fileSecurity';
+} from '../src/types/kopiqo.js';
+import { SERVER_CONFIG, isSupabaseConfigured } from './config.js';
+import { safeResolvePrivatePath } from './fileSecurity.js';
 
 export const DEFAULT_SERVER_PRICING: PricingConfig = {
   id: 'default-campus-pricing',
