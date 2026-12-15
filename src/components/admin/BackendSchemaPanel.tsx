@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Database,
@@ -8,17 +9,19 @@ import {
   Trash2,
 } from 'lucide-react';
 import schemaSql from '../../lib/storage/supabaseSchema.sql?raw';
-import type { PrintOrder } from '../../types/kopiqo';
+import type { AdminSessionInfo, PrintOrder } from '../../types/kopiqo';
 
 interface BackendSchemaPanelProps {
   orders: PrintOrder[];
   adminUsername: string;
+  persistence?: AdminSessionInfo['persistence'];
   onClearAllOrders: () => Promise<void>;
 }
 
 export function BackendSchemaPanel({
   orders,
   adminUsername,
+  persistence,
   onClearAllOrders,
 }: BackendSchemaPanelProps) {
   const [showSql, setShowSql] = useState(false);
@@ -45,8 +48,30 @@ export function BackendSchemaPanel({
     }
   };
 
+  const modeLabel =
+    persistence?.mode === 'supabase'
+      ? 'Supabase PostgreSQL + Private Storage Buckets (Durable)'
+      : persistence?.mode === 'ephemeral-tmp'
+        ? 'Vercel Serverless /tmp (Ephemeral — add Supabase env vars for durability)'
+        : 'Local JSON Store + Private Server Disk';
+
   return (
     <div className="space-y-5">
+      {persistence?.mode === 'ephemeral-tmp' && (
+        <div className="flex items-start gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950">
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+          <div>
+            <p className="font-bold">Ephemeral Serverless Storage Active</p>
+            <p className="mt-0.5">
+              Orders and uploaded files in serverless <code>/tmp</code> reset on cold
+              starts. Run the SQL schema below in Supabase and set{' '}
+              <code>SUPABASE_URL</code> + <code>SUPABASE_SERVICE_ROLE_KEY</code> in
+              Vercel Environment Variables for permanent storage.
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="grid gap-5 md:grid-cols-2">
         <section className="rounded-2xl border border-zinc-200/80 bg-white p-5">
           <div className="flex items-center gap-2">
@@ -56,7 +81,10 @@ export function BackendSchemaPanel({
             </h2>
           </div>
           <p className="mt-1.5 text-xs text-zinc-600">
-            SQLite &amp; private server file storage holding{' '}
+            Backend mode: <span className="font-semibold text-zinc-900">{modeLabel}</span>
+          </p>
+          <p className="mt-1 text-xs text-zinc-600">
+            Currently holding{' '}
             <span className="font-num font-bold text-zinc-950">
               {orders.length}
             </span>{' '}
@@ -105,8 +133,8 @@ export function BackendSchemaPanel({
               from server environment variables
             </li>
             <li>
-              • PDFs, proofs &amp; QR validated via binary signatures and stored outside
-              public web root
+              • PDFs, proofs &amp; QR validated via binary signatures and stored in
+              private non-public storage
             </li>
             <li>
               • Order bills recomputed on server from active database pricing
@@ -123,11 +151,10 @@ export function BackendSchemaPanel({
         >
           <div>
             <h2 className="font-display text-base font-bold text-zinc-950">
-              PostgreSQL / Supabase Migration Schema
+              Supabase PostgreSQL &amp; Storage Schema
             </h2>
             <p className="text-xs text-zinc-500">
-              Optional SQL schema for deploying with hosted PostgreSQL &amp; Storage
-              Buckets.
+              Run once in Supabase SQL Editor for durable persistence on Vercel.
             </p>
           </div>
           {showSql ? (

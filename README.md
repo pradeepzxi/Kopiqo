@@ -9,7 +9,20 @@ Installable Progressive Web App and full-stack web platform for college students
 
 ## Tech Stack
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, `pdf-lib`, `lucide-react`
-- **Backend**: Express, Multer, Node built-in SQLite (`node:sqlite`), `pdf-lib` server verification, `scrypt` password hashing, `HttpOnly` + `SameSite=Strict` cookie sessions
+- **Backend**: Express, Multer, `pdf-lib` server verification, `scrypt` password hashing, `HttpOnly` + `SameSite=Strict` cookie sessions
+- **Storage**: Local atomic JSON + private disk storage locally, or **Supabase PostgreSQL + Private Storage Buckets** in Vercel Serverless production (`src/lib/storage/supabaseSchema.sql`)
+
+## Vercel Deployment Setup
+
+`vercel.json` and `api/index.ts` configure SPA routing (`/print`, `/admin`) and serverless `/api/*` endpoints automatically when connected to GitHub.
+
+Add these **Environment Variables** in Vercel → **Project Settings → Environment Variables** (Production & Preview):
+1. `KOPIQO_ADMIN_USERNAME` — your chosen admin username (e.g. `kopiqo_admin`)
+2. `KOPIQO_ADMIN_PASSWORD_HASH` — run `npm run hash-password` locally and paste the `scrypt$...` output
+3. `KOPIQO_SESSION_SECRET` — a random 64-character hex secret
+4. *(Recommended for persistent orders/files on Vercel)*:
+   - Run `src/lib/storage/supabaseSchema.sql` in your Supabase SQL Editor
+   - Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in Vercel Environment Variables
 
 ## Local Setup
 
@@ -23,7 +36,7 @@ Installable Progressive Web App and full-stack web platform for college students
    cp .env.example .env
    npm run hash-password
    ```
-   Set `KOPIQO_ADMIN_USERNAME`, `KOPIQO_ADMIN_PASSWORD_HASH`, and a random 64-character `KOPIQO_SESSION_SECRET` inside `.env`.
+   Set `KOPIQO_ADMIN_USERNAME`, `KOPIQO_ADMIN_PASSWORD_HASH`, and `KOPIQO_SESSION_SECRET` inside `.env`.
 
 3. Build and run:
    ```bash

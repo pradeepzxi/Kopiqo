@@ -1,24 +1,44 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
+const isServerless = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+
+const runtimeRoot = isServerless
+  ? path.join(os.tmpdir(), 'kopiqo-runtime')
+  : path.resolve(process.cwd(), 'server');
+
 export const SERVER_CONFIG = {
   port: Number(process.env.PORT || 4173),
   apiPort: Number(process.env.API_PORT || 4000),
   nodeEnv: process.env.NODE_ENV || 'development',
-  cookieSecure: process.env.COOKIE_SECURE === 'true',
+  isServerless,
+  cookieSecure: process.env.COOKIE_SECURE === 'true' || isServerless,
   adminUsername: (process.env.KOPIQO_ADMIN_USERNAME || '').trim(),
   adminPasswordHash: (process.env.KOPIQO_ADMIN_PASSWORD_HASH || '').trim(),
   sessionSecret: (process.env.KOPIQO_SESSION_SECRET || '').trim(),
+  supabaseUrl: (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, ''),
+  supabaseServiceKey: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
   sessionCookieName: 'kopiqo_admin_session',
-  sessionTtlMs: 8 * 60 * 60 * 1000, // 8 hours
-  loginWindowMs: 15 * 60 * 1000, // 15 minutes
+  sessionTtlMs: 8 * 60 * 60 * 1000,
+  loginWindowMs: 15 * 60 * 1000,
   loginMaxFailures: 5,
-  dataDir: path.resolve(process.cwd(), 'server', 'data'),
-  privateStorageDir: path.resolve(process.cwd(), 'server', 'storage', 'private'),
+  dataDir: isServerless
+    ? path.join(runtimeRoot, 'data')
+    : path.join(runtimeRoot, 'data'),
+  privateStorageDir: isServerless
+    ? path.join(runtimeRoot, 'private')
+    : path.join(runtimeRoot, 'storage', 'private'),
 };
+
+export function isSupabaseConfigured(): boolean {
+  return Boolean(SERVER_CONFIG.supabaseUrl && SERVER_CONFIG.supabaseServiceKey);
+}
 
 export function isAdminAuthConfigured(): boolean {
   return Boolean(

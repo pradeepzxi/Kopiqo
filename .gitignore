@@ -2,7 +2,9 @@ node_modules/
 dist/
 dist-server/
 .env
+.vercel/
 server/data/*.db
 server/data/*.db-*
+server/data/*.json
 server/storage/private/
 *.local

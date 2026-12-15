@@ -1,7 +1,5 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { SERVER_CONFIG } from './config';
 import type {
   BillBreakdown,
   DeliverySlot,
@@ -11,99 +9,8 @@ import type {
   PricingConfig,
   PrintOrder,
 } from '../src/types/kopiqo';
-
-fs.mkdirSync(SERVER_CONFIG.dataDir, { recursive: true });
-fs.mkdirSync(path.join(SERVER_CONFIG.privateStorageDir, 'pdfs'), { recursive: true });
-fs.mkdirSync(path.join(SERVER_CONFIG.privateStorageDir, 'proofs'), { recursive: true });
-fs.mkdirSync(path.join(SERVER_CONFIG.privateStorageDir, 'qr'), { recursive: true });
-
-const dbPath = path.join(SERVER_CONFIG.dataDir, 'kopiqo.db');
-export const db = new DatabaseSync(dbPath);
-
-db.exec(`
-  pragma journal_mode = WAL;
-  pragma foreign_keys = ON;
-
-  create table if not exists pricing_config (
-    id text primary key,
-    bw_single_rate real not null,
-    bw_duplex_rate real not null,
-    color_single_rate real not null,
-    color_duplex_rate real not null,
-    duplex_billing_mode text not null,
-    a3_multiplier real not null,
-    binding_prices_json text not null,
-    binding_billing_mode text not null,
-    delivery_fee real not null,
-    free_delivery_threshold real not null,
-    upi_id text not null,
-    upi_payee_name text not null,
-    payment_qr_key text,
-    payment_qr_mime text,
-    payment_qr_filename text,
-    payment_qr_note text,
-    updated_at text not null
-  );
-
-  create table if not exists delivery_slots (
-    id text primary key,
-    label text not null,
-    subtitle text not null,
-    delivery_window text not null,
-    cutoff_time text not null,
-    slot_period text not null,
-    max_orders integer not null,
-    enabled integer not null,
-    force_open integer not null,
-    sort_order integer not null
-  );
-
-  create table if not exists print_orders (
-    id text primary key,
-    reference_id text unique not null,
-    created_at text not null,
-    updated_at text not null,
-    student_name text not null,
-    phone text not null,
-    drop_type text not null,
-    drop_location text not null,
-    delivery_note text,
-    slot_id text not null,
-    slot_label_snapshot text not null,
-    slot_window_snapshot text not null,
-    spec_mode text not null,
-    files_json text not null,
-    file_storage_json text not null,
-    total_pages integer not null,
-    total_sheets integer not null,
-    bill_json text not null,
-    proof_storage_key text not null,
-    proof_file_name text not null,
-    proof_mime_type text not null,
-    proof_size_bytes integer not null,
-    proof_utr text,
-    disclaimer_accepted integer not null,
-    status text not null,
-    admin_note text,
-    student_access_token_hash text not null
-  );
-
-  create table if not exists admin_sessions (
-    token_hash text primary key,
-    username text not null,
-    role text not null,
-    created_at integer not null,
-    expires_at integer not null,
-    user_agent text
-  );
-
-  create table if not exists login_rate_limits (
-    rate_key text primary key,
-    attempts integer not null,
-    window_start integer not null,
-    locked_until integer not null
-  );
-`);
+import { SERVER_CONFIG, isSupabaseConfigured } from './config';
+import { safeResolvePrivatePath } from './fileSecurity';
 
 export const DEFAULT_SERVER_PRICING: PricingConfig = {
   id: 'default-campus-pricing',
@@ -124,7 +31,8 @@ export const DEFAULT_SERVER_PRICING: PricingConfig = {
   freeDeliveryThreshold: 120,
   upiId: 'kopiqo.campus@upi',
   upiPayeeName: 'Kopiqo Campus Print',
-  paymentQrNote: 'Scan QR or pay to the UPI ID above, then attach your screenshot.',
+  paymentQrNote:
+    'Scan QR or pay to the UPI ID above, then attach your screenshot.',
   updatedAt: new Date().toISOString(),
 };
 
@@ -154,26 +62,6 @@ export const DEFAULT_SERVER_SLOTS: DeliverySlot[] = [
     sortOrder: 2,
   },
 ];
-
-function seedDefaultsIfEmpty(): void {
-  const pricingCount = db
-    .prepare('select count(*) as cnt from pricing_config')
-    .get() as { cnt: number };
-
-  if (pricingCount.cnt === 0) {
-    savePricingInDb(DEFAULT_SERVER_PRICING);
-  }
-
-  const slotsCount = db
-    .prepare('select count(*) as cnt from delivery_slots')
-    .get() as { cnt: number };
-
-  if (slotsCount.cnt === 0) {
-    for (const slot of DEFAULT_SERVER_SLOTS) {
-      upsertSlotInDb(slot);
-    }
-  }
-}
 
 export interface StoredQrInfo {
   key: string | null;
@@ -218,22 +106,178 @@ export interface StoredOrderRow {
   studentAccessTokenHash: string;
 }
 
-export function getPricingFromDb(): PricingConfig & { qrInfo: StoredQrInfo } {
-  const row = db
-    .prepare('select * from pricing_config where id = ?')
-    .get('default-campus-pricing') as Record<string, unknown> | undefined;
+export interface AdminSessionRecord {
+  tokenHash: string;
+  username: string;
+  role: 'admin';
+  createdAt: number;
+  expiresAt: number;
+  userAgent: string;
+}
 
-  if (!row) {
-    return {
-      ...DEFAULT_SERVER_PRICING,
-      qrInfo: { key: null, mime: null, fileName: null },
-    };
+interface RateLimitRecord {
+  attempts: number;
+  windowStart: number;
+  lockedUntil: number;
+}
+
+interface JsonStoreState {
+  pricing: PricingConfig & { qrInfo: StoredQrInfo };
+  slots: DeliverySlot[];
+  orders: StoredOrderRow[];
+  sessions: Record<string, AdminSessionRecord>;
+  rateLimits: Record<string, RateLimitRecord>;
+}
+
+export type PrivateBucketKind = 'pdfs' | 'proofs' | 'qr';
+
+const SUPABASE_BUCKETS: Record<PrivateBucketKind, string> = {
+  pdfs: 'print-pdfs',
+  proofs: 'payment-proofs',
+  qr: 'payment-qr',
+};
+
+export function getPersistenceInfo(): {
+  mode: 'supabase' | 'local-file' | 'ephemeral-tmp';
+  persistent: boolean;
+} {
+  if (isSupabaseConfigured()) {
+    return { mode: 'supabase', persistent: true };
   }
+  if (SERVER_CONFIG.isServerless) {
+    return { mode: 'ephemeral-tmp', persistent: false };
+  }
+  return { mode: 'local-file', persistent: true };
+}
 
-  const qrKey = row.payment_qr_key ? String(row.payment_qr_key) : null;
+// ---------------------------------------------------------------------------
+// 1. Portable Atomic JSON + Private File Store (Node 18/20/22/24 compatible)
+// ---------------------------------------------------------------------------
+const storeFilePath = path.join(SERVER_CONFIG.dataDir, 'kopiqo-store.json');
+let writeChain: Promise<unknown> = Promise.resolve();
 
+function createInitialJsonState(): JsonStoreState {
   return {
-    id: String(row.id),
+    pricing: {
+      ...DEFAULT_SERVER_PRICING,
+      updatedAt: new Date().toISOString(),
+      qrInfo: { key: null, mime: null, fileName: null },
+    },
+    slots: DEFAULT_SERVER_SLOTS.map((s) => ({ ...s })),
+    orders: [],
+    sessions: {},
+    rateLimits: {},
+  };
+}
+
+async function ensureLocalDirs(): Promise<void> {
+  await fs.mkdir(SERVER_CONFIG.dataDir, { recursive: true });
+  await fs.mkdir(path.join(SERVER_CONFIG.privateStorageDir, 'pdfs'), {
+    recursive: true,
+  });
+  await fs.mkdir(path.join(SERVER_CONFIG.privateStorageDir, 'proofs'), {
+    recursive: true,
+  });
+  await fs.mkdir(path.join(SERVER_CONFIG.privateStorageDir, 'qr'), {
+    recursive: true,
+  });
+}
+
+async function readJsonState(): Promise<JsonStoreState> {
+  await ensureLocalDirs();
+  try {
+    const raw = await fs.readFile(storeFilePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<JsonStoreState>;
+    const initial = createInitialJsonState();
+    return {
+      pricing: parsed.pricing ?? initial.pricing,
+      slots:
+        Array.isArray(parsed.slots) && parsed.slots.length > 0
+          ? parsed.slots
+          : initial.slots,
+      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+      sessions: parsed.sessions ?? {},
+      rateLimits: parsed.rateLimits ?? {},
+    };
+  } catch {
+    const initial = createInitialJsonState();
+    await writeJsonStateDirect(initial);
+    return initial;
+  }
+}
+
+async function writeJsonStateDirect(state: JsonStoreState): Promise<void> {
+  await ensureLocalDirs();
+  const tmpFile = `${storeFilePath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmpFile, JSON.stringify(state, null, 2), 'utf8');
+  await fs.rename(tmpFile, storeFilePath);
+}
+
+function mutateJsonState<T>(
+  mutator: (state: JsonStoreState) => T | Promise<T>
+): Promise<T> {
+  const next = writeChain.then(async () => {
+    const state = await readJsonState();
+    const result = await mutator(state);
+    await writeJsonStateDirect(state);
+    return result;
+  });
+  writeChain = next.catch(() => undefined);
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Supabase REST + Storage Adapter (when SUPABASE_URL + SERVICE_ROLE set)
+// ---------------------------------------------------------------------------
+const ensuredBuckets = new Set<string>();
+
+function supabaseHeaders(extra?: Record<string, string>): Record<string, string> {
+  return {
+    apikey: SERVER_CONFIG.supabaseServiceKey,
+    Authorization: `Bearer ${SERVER_CONFIG.supabaseServiceKey}`,
+    'Content-Type': 'application/json',
+    ...extra,
+  };
+}
+
+async function supabaseRest<T>(
+  tablePath: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const url = `${SERVER_CONFIG.supabaseUrl}/rest/v1/${tablePath}`;
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      ...supabaseHeaders(),
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Supabase REST error (${res.status}): ${text}`);
+  }
+  return (text ? JSON.parse(text) : null) as T;
+}
+
+async function ensureSupabaseBucket(bucket: string): Promise<void> {
+  if (ensuredBuckets.has(bucket)) return;
+  const res = await fetch(`${SERVER_CONFIG.supabaseUrl}/storage/v1/bucket`, {
+    method: 'POST',
+    headers: supabaseHeaders(),
+    body: JSON.stringify({ id: bucket, name: bucket, public: false }),
+  });
+  if (res.ok || res.status === 409) {
+    ensuredBuckets.add(bucket);
+  }
+}
+
+function mapSupabasePricingRow(
+  row: Record<string, unknown>
+): PricingConfig & { qrInfo: StoredQrInfo } {
+  const qrKey = row.payment_qr_key ? String(row.payment_qr_key) : null;
+  const updatedAt = String(row.updated_at || new Date().toISOString());
+  return {
+    id: String(row.id || 'default-campus-pricing'),
     bwSingleRate: Number(row.bw_single_rate),
     bwDuplexRate: Number(row.bw_duplex_rate),
     colorSingleRate: Number(row.color_single_rate),
@@ -241,156 +285,52 @@ export function getPricingFromDb(): PricingConfig & { qrInfo: StoredQrInfo } {
     duplexBillingMode:
       row.duplex_billing_mode === 'per_page' ? 'per_page' : 'per_sheet',
     a3Multiplier: Number(row.a3_multiplier),
-    bindingPrices: JSON.parse(String(row.binding_prices_json)),
+    bindingPrices:
+      typeof row.binding_prices === 'string'
+        ? JSON.parse(row.binding_prices)
+        : (row.binding_prices as PricingConfig['bindingPrices']),
     bindingBillingMode:
       row.binding_billing_mode === 'per_order' ? 'per_order' : 'per_copy',
     deliveryFee: Number(row.delivery_fee),
     freeDeliveryThreshold: Number(row.free_delivery_threshold),
-    upiId: String(row.upi_id),
-    upiPayeeName: String(row.upi_payee_name),
-    paymentQrDataUrl: qrKey ? `/api/public/payment-qr?v=${encodeURIComponent(String(row.updated_at))}` : undefined,
-    paymentQrFileName: row.payment_qr_filename ? String(row.payment_qr_filename) : undefined,
-    paymentQrNote: row.payment_qr_note ? String(row.payment_qr_note) : undefined,
-    updatedAt: String(row.updated_at),
+    upiId: String(row.upi_id ?? ''),
+    upiPayeeName: String(row.upi_payee_name ?? ''),
+    paymentQrDataUrl: qrKey
+      ? `/api/public/payment-qr?v=${encodeURIComponent(updatedAt)}`
+      : undefined,
+    paymentQrFileName: row.payment_qr_filename
+      ? String(row.payment_qr_filename)
+      : undefined,
+    paymentQrNote: row.payment_qr_note
+      ? String(row.payment_qr_note)
+      : undefined,
+    updatedAt,
     qrInfo: {
       key: qrKey,
       mime: row.payment_qr_mime ? String(row.payment_qr_mime) : null,
-      fileName: row.payment_qr_filename ? String(row.payment_qr_filename) : null,
+      fileName: row.payment_qr_filename
+        ? String(row.payment_qr_filename)
+        : null,
     },
   };
 }
 
-export function savePricingInDb(
-  pricing: PricingConfig,
-  qrOverride?: StoredQrInfo | null
-): void {
-  const existing = db
-    .prepare(
-      'select payment_qr_key, payment_qr_mime, payment_qr_filename from pricing_config where id = ?'
-    )
-    .get('default-campus-pricing') as Record<string, unknown> | undefined;
-
-  const qrKey: string | null =
-    qrOverride === undefined
-      ? existing?.payment_qr_key
-        ? String(existing.payment_qr_key)
-        : null
-      : qrOverride?.key ?? null;
-  const qrMime: string | null =
-    qrOverride === undefined
-      ? existing?.payment_qr_mime
-        ? String(existing.payment_qr_mime)
-        : null
-      : qrOverride?.mime ?? null;
-  const qrName: string | null =
-    qrOverride === undefined
-      ? existing?.payment_qr_filename
-        ? String(existing.payment_qr_filename)
-        : null
-      : qrOverride?.fileName ?? null;
-
-  db.prepare(
-    `insert into pricing_config (
-      id, bw_single_rate, bw_duplex_rate, color_single_rate, color_duplex_rate,
-      duplex_billing_mode, a3_multiplier, binding_prices_json, binding_billing_mode,
-      delivery_fee, free_delivery_threshold, upi_id, upi_payee_name,
-      payment_qr_key, payment_qr_mime, payment_qr_filename, payment_qr_note, updated_at
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    on conflict(id) do update set
-      bw_single_rate = excluded.bw_single_rate,
-      bw_duplex_rate = excluded.bw_duplex_rate,
-      color_single_rate = excluded.color_single_rate,
-      color_duplex_rate = excluded.color_duplex_rate,
-      duplex_billing_mode = excluded.duplex_billing_mode,
-      a3_multiplier = excluded.a3_multiplier,
-      binding_prices_json = excluded.binding_prices_json,
-      binding_billing_mode = excluded.binding_billing_mode,
-      delivery_fee = excluded.delivery_fee,
-      free_delivery_threshold = excluded.free_delivery_threshold,
-      upi_id = excluded.upi_id,
-      upi_payee_name = excluded.upi_payee_name,
-      payment_qr_key = excluded.payment_qr_key,
-      payment_qr_mime = excluded.payment_qr_mime,
-      payment_qr_filename = excluded.payment_qr_filename,
-      payment_qr_note = excluded.payment_qr_note,
-      updated_at = excluded.updated_at`
-  ).run(
-    'default-campus-pricing',
-    pricing.bwSingleRate,
-    pricing.bwDuplexRate,
-    pricing.colorSingleRate,
-    pricing.colorDuplexRate,
-    pricing.duplexBillingMode,
-    pricing.a3Multiplier,
-    JSON.stringify(pricing.bindingPrices),
-    pricing.bindingBillingMode,
-    pricing.deliveryFee,
-    pricing.freeDeliveryThreshold,
-    pricing.upiId,
-    pricing.upiPayeeName,
-    qrKey,
-    qrMime,
-    qrName,
-    pricing.paymentQrNote ?? null,
-    new Date().toISOString()
-  );
+function mapSupabaseSlotRow(row: Record<string, unknown>): DeliverySlot {
+  return {
+    id: String(row.id),
+    label: String(row.label),
+    subtitle: String(row.subtitle ?? ''),
+    deliveryWindow: String(row.delivery_window),
+    cutoffTime: String(row.cutoff_time),
+    slotPeriod: row.slot_period === 'evening' ? 'evening' : 'morning',
+    maxOrders: Number(row.max_orders),
+    enabled: Boolean(row.enabled),
+    forceOpen: Boolean(row.force_open),
+    sortOrder: Number(row.sort_order),
+  };
 }
 
-export function getSlotsFromDb(): DeliverySlot[] {
-  const rows = db
-    .prepare('select * from delivery_slots order by sort_order asc')
-    .all() as Array<Record<string, unknown>>;
-
-  return rows.map((r) => ({
-    id: String(r.id),
-    label: String(r.label),
-    subtitle: String(r.subtitle),
-    deliveryWindow: String(r.delivery_window),
-    cutoffTime: String(r.cutoff_time),
-    slotPeriod: r.slot_period === 'evening' ? 'evening' : 'morning',
-    maxOrders: Number(r.max_orders),
-    enabled: Boolean(r.enabled),
-    forceOpen: Boolean(r.force_open),
-    sortOrder: Number(r.sort_order),
-  }));
-}
-
-export function upsertSlotInDb(slot: DeliverySlot): void {
-  db.prepare(
-    `insert into delivery_slots (
-      id, label, subtitle, delivery_window, cutoff_time, slot_period,
-      max_orders, enabled, force_open, sort_order
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    on conflict(id) do update set
-      label = excluded.label,
-      subtitle = excluded.subtitle,
-      delivery_window = excluded.delivery_window,
-      cutoff_time = excluded.cutoff_time,
-      slot_period = excluded.slot_period,
-      max_orders = excluded.max_orders,
-      enabled = excluded.enabled,
-      force_open = excluded.force_open,
-      sort_order = excluded.sort_order`
-  ).run(
-    slot.id,
-    slot.label,
-    slot.subtitle,
-    slot.deliveryWindow,
-    slot.cutoffTime,
-    slot.slotPeriod,
-    slot.maxOrders,
-    slot.enabled ? 1 : 0,
-    slot.forceOpen ? 1 : 0,
-    slot.sortOrder
-  );
-}
-
-export function deleteSlotInDb(slotId: string): boolean {
-  const result = db.prepare('delete from delivery_slots where id = ?').run(slotId);
-  return Number(result.changes) > 0;
-}
-
-function mapOrderRow(row: Record<string, unknown>): StoredOrderRow {
+function mapSupabaseOrderRow(row: Record<string, unknown>): StoredOrderRow {
   return {
     id: String(row.id),
     referenceId: String(row.reference_id),
@@ -405,11 +345,20 @@ function mapOrderRow(row: Record<string, unknown>): StoredOrderRow {
     slotLabelSnapshot: String(row.slot_label_snapshot),
     slotWindowSnapshot: String(row.slot_window_snapshot),
     specMode: row.spec_mode === 'per_file' ? 'per_file' : 'per_order',
-    files: JSON.parse(String(row.files_json)),
-    fileStorage: JSON.parse(String(row.file_storage_json)),
+    files:
+      typeof row.files_json === 'string'
+        ? JSON.parse(row.files_json)
+        : (row.files_json as OrderPdfSnapshot[]),
+    fileStorage:
+      typeof row.file_storage_json === 'string'
+        ? JSON.parse(row.file_storage_json)
+        : (row.file_storage_json as StoredFileMeta[]),
     totalPages: Number(row.total_pages),
     totalSheets: Number(row.total_sheets),
-    bill: JSON.parse(String(row.bill_json)),
+    bill:
+      typeof row.bill_json === 'string'
+        ? JSON.parse(row.bill_json)
+        : (row.bill_json as BillBreakdown),
     proofStorageKey: String(row.proof_storage_key),
     proofFileName: String(row.proof_file_name),
     proofMimeType: String(row.proof_mime_type),
@@ -422,77 +371,555 @@ function mapOrderRow(row: Record<string, unknown>): StoredOrderRow {
   };
 }
 
-export function getAllOrdersFromDb(): StoredOrderRow[] {
-  const rows = db
-    .prepare('select * from print_orders order by created_at desc')
-    .all() as Array<Record<string, unknown>>;
-  return rows.map(mapOrderRow);
-}
+// ---------------------------------------------------------------------------
+// 3. Unified Async Data Access API
+// ---------------------------------------------------------------------------
+export async function getPricingFromDb(): Promise<
+  PricingConfig & { qrInfo: StoredQrInfo }
+> {
+  if (!isSupabaseConfigured()) {
+    const state = await readJsonState();
+    const updatedAt = state.pricing.updatedAt || new Date().toISOString();
+    const qrKey = state.pricing.qrInfo?.key ?? null;
+    return {
+      ...DEFAULT_SERVER_PRICING,
+      ...state.pricing,
+      paymentQrDataUrl: qrKey
+        ? `/api/public/payment-qr?v=${encodeURIComponent(updatedAt)}`
+        : undefined,
+      qrInfo: state.pricing.qrInfo ?? { key: null, mime: null, fileName: null },
+    };
+  }
 
-export function getOrderByIdFromDb(orderId: string): StoredOrderRow | null {
-  const row = db
-    .prepare('select * from print_orders where id = ?')
-    .get(orderId) as Record<string, unknown> | undefined;
-  return row ? mapOrderRow(row) : null;
-}
-
-export function insertOrderInDb(order: StoredOrderRow): void {
-  db.prepare(
-    `insert into print_orders (
-      id, reference_id, created_at, updated_at, student_name, phone,
-      drop_type, drop_location, delivery_note, slot_id, slot_label_snapshot,
-      slot_window_snapshot, spec_mode, files_json, file_storage_json,
-      total_pages, total_sheets, bill_json, proof_storage_key, proof_file_name,
-      proof_mime_type, proof_size_bytes, proof_utr, disclaimer_accepted, status,
-      admin_note, student_access_token_hash
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    order.id,
-    order.referenceId,
-    order.createdAt,
-    order.updatedAt,
-    order.studentName,
-    order.phone,
-    order.dropType,
-    order.dropLocation,
-    order.deliveryNote ?? null,
-    order.slotId,
-    order.slotLabelSnapshot,
-    order.slotWindowSnapshot,
-    order.specMode,
-    JSON.stringify(order.files),
-    JSON.stringify(order.fileStorage),
-    order.totalPages,
-    order.totalSheets,
-    JSON.stringify(order.bill),
-    order.proofStorageKey,
-    order.proofFileName,
-    order.proofMimeType,
-    order.proofSizeBytes,
-    order.proofUtr ?? null,
-    order.disclaimerAccepted ? 1 : 0,
-    order.status,
-    order.adminNote ?? null,
-    order.studentAccessTokenHash
+  const rows = await supabaseRest<Array<Record<string, unknown>>>(
+    'pricing_configs?id=eq.default-campus-pricing&select=*'
   );
+  if (rows.length > 0) {
+    return mapSupabasePricingRow(rows[0]);
+  }
+  await savePricingInDb(DEFAULT_SERVER_PRICING);
+  return {
+    ...DEFAULT_SERVER_PRICING,
+    qrInfo: { key: null, mime: null, fileName: null },
+  };
 }
 
-export function updateOrderStatusInDb(
+export async function savePricingInDb(
+  pricing: PricingConfig,
+  qrOverride?: StoredQrInfo | null
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      const existingQr = state.pricing.qrInfo ?? {
+        key: null,
+        mime: null,
+        fileName: null,
+      };
+      const nextQr: StoredQrInfo =
+        qrOverride === undefined
+          ? existingQr
+          : qrOverride ?? { key: null, mime: null, fileName: null };
+
+      state.pricing = {
+        ...DEFAULT_SERVER_PRICING,
+        ...pricing,
+        id: 'default-campus-pricing',
+        paymentQrDataUrl: nextQr.key
+          ? `/api/public/payment-qr?v=${encodeURIComponent(nowIso)}`
+          : undefined,
+        paymentQrFileName: nextQr.fileName ?? undefined,
+        updatedAt: nowIso,
+        qrInfo: nextQr,
+      };
+    });
+    return;
+  }
+
+  const existingRows = await supabaseRest<Array<Record<string, unknown>>>(
+    'pricing_configs?id=eq.default-campus-pricing&select=payment_qr_key,payment_qr_mime,payment_qr_filename'
+  );
+  const existing = existingRows[0];
+  const nextQr: StoredQrInfo =
+    qrOverride === undefined
+      ? {
+          key: existing?.payment_qr_key ? String(existing.payment_qr_key) : null,
+          mime: existing?.payment_qr_mime
+            ? String(existing.payment_qr_mime)
+            : null,
+          fileName: existing?.payment_qr_filename
+            ? String(existing.payment_qr_filename)
+            : null,
+        }
+      : qrOverride ?? { key: null, mime: null, fileName: null };
+
+  await supabaseRest('pricing_configs?on_conflict=id', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({
+      id: 'default-campus-pricing',
+      bw_single_rate: pricing.bwSingleRate,
+      bw_duplex_rate: pricing.bwDuplexRate,
+      color_single_rate: pricing.colorSingleRate,
+      color_duplex_rate: pricing.colorDuplexRate,
+      duplex_billing_mode: pricing.duplexBillingMode,
+      a3_multiplier: pricing.a3Multiplier,
+      binding_prices: pricing.bindingPrices,
+      binding_billing_mode: pricing.bindingBillingMode,
+      delivery_fee: pricing.deliveryFee,
+      free_delivery_threshold: pricing.freeDeliveryThreshold,
+      upi_id: pricing.upiId,
+      upi_payee_name: pricing.upiPayeeName,
+      payment_qr_key: nextQr.key,
+      payment_qr_mime: nextQr.mime,
+      payment_qr_filename: nextQr.fileName,
+      payment_qr_note: pricing.paymentQrNote ?? null,
+      updated_at: nowIso,
+    }),
+  });
+}
+
+export async function getSlotsFromDb(): Promise<DeliverySlot[]> {
+  if (!isSupabaseConfigured()) {
+    const state = await readJsonState();
+    return [...state.slots].sort((a, b) => a.sortOrder - b.sortOrder);
+  }
+
+  const rows = await supabaseRest<Array<Record<string, unknown>>>(
+    'delivery_slots?select=*&order=sort_order.asc'
+  );
+  if (rows.length === 0) {
+    for (const slot of DEFAULT_SERVER_SLOTS) {
+      await upsertSlotInDb(slot);
+    }
+    return DEFAULT_SERVER_SLOTS;
+  }
+  return rows.map(mapSupabaseSlotRow);
+}
+
+export async function upsertSlotInDb(slot: DeliverySlot): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      const idx = state.slots.findIndex((s) => s.id === slot.id);
+      if (idx >= 0) {
+        state.slots[idx] = { ...slot };
+      } else {
+        state.slots.push({ ...slot });
+      }
+      state.slots.sort((a, b) => a.sortOrder - b.sortOrder);
+    });
+    return;
+  }
+
+  await supabaseRest('delivery_slots?on_conflict=id', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({
+      id: slot.id,
+      label: slot.label,
+      subtitle: slot.subtitle,
+      delivery_window: slot.deliveryWindow,
+      cutoff_time: slot.cutoffTime,
+      slot_period: slot.slotPeriod,
+      max_orders: slot.maxOrders,
+      enabled: slot.enabled,
+      force_open: slot.forceOpen,
+      sort_order: slot.sortOrder,
+    }),
+  });
+}
+
+export async function deleteSlotInDb(slotId: string): Promise<boolean> {
+  if (!isSupabaseConfigured()) {
+    return mutateJsonState((state) => {
+      const before = state.slots.length;
+      state.slots = state.slots.filter((s) => s.id !== slotId);
+      return state.slots.length < before;
+    });
+  }
+
+  const deleted = await supabaseRest<Array<Record<string, unknown>>>(
+    `delivery_slots?id=eq.${encodeURIComponent(slotId)}`,
+    {
+      method: 'DELETE',
+      headers: { Prefer: 'return=representation' },
+    }
+  );
+  return deleted.length > 0;
+}
+
+export async function resetSlotsInDb(): Promise<DeliverySlot[]> {
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      state.slots = DEFAULT_SERVER_SLOTS.map((s) => ({ ...s }));
+    });
+    return getSlotsFromDb();
+  }
+
+  await supabaseRest('delivery_slots?id=neq.__none__', { method: 'DELETE' });
+  for (const slot of DEFAULT_SERVER_SLOTS) {
+    await upsertSlotInDb(slot);
+  }
+  return getSlotsFromDb();
+}
+
+export async function getAllOrdersFromDb(): Promise<StoredOrderRow[]> {
+  if (!isSupabaseConfigured()) {
+    const state = await readJsonState();
+    return [...state.orders].sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }
+
+  const rows = await supabaseRest<Array<Record<string, unknown>>>(
+    'print_orders?select=*&order=created_at.desc'
+  );
+  return rows.map(mapSupabaseOrderRow);
+}
+
+export async function getOrderByIdFromDb(
+  orderId: string
+): Promise<StoredOrderRow | null> {
+  if (!isSupabaseConfigured()) {
+    const state = await readJsonState();
+    return state.orders.find((o) => o.id === orderId) ?? null;
+  }
+
+  const rows = await supabaseRest<Array<Record<string, unknown>>>(
+    `print_orders?id=eq.${encodeURIComponent(orderId)}&select=*`
+  );
+  return rows[0] ? mapSupabaseOrderRow(rows[0]) : null;
+}
+
+export async function insertOrderInDb(order: StoredOrderRow): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      state.orders.unshift(order);
+    });
+    return;
+  }
+
+  await supabaseRest('print_orders', {
+    method: 'POST',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({
+      id: order.id,
+      reference_id: order.referenceId,
+      created_at: order.createdAt,
+      updated_at: order.updatedAt,
+      student_name: order.studentName,
+      phone: order.phone,
+      drop_type: order.dropType,
+      drop_location: order.dropLocation,
+      delivery_note: order.deliveryNote ?? null,
+      slot_id: order.slotId,
+      slot_label_snapshot: order.slotLabelSnapshot,
+      slot_window_snapshot: order.slotWindowSnapshot,
+      spec_mode: order.specMode,
+      files_json: order.files,
+      file_storage_json: order.fileStorage,
+      total_pages: order.totalPages,
+      total_sheets: order.totalSheets,
+      bill_json: order.bill,
+      proof_storage_key: order.proofStorageKey,
+      proof_file_name: order.proofFileName,
+      proof_mime_type: order.proofMimeType,
+      proof_size_bytes: order.proofSizeBytes,
+      proof_utr: order.proofUtr ?? null,
+      disclaimer_accepted: order.disclaimerAccepted,
+      status: order.status,
+      admin_note: order.adminNote ?? null,
+      student_access_token_hash: order.studentAccessTokenHash,
+    }),
+  });
+}
+
+export async function updateOrderStatusInDb(
   orderId: string,
   status: OrderStatus,
   adminNote?: string
-): StoredOrderRow | null {
-  const existing = getOrderByIdFromDb(orderId);
-  if (!existing) return null;
-
+): Promise<StoredOrderRow | null> {
   const updatedAt = new Date().toISOString();
-  const nextNote = adminNote !== undefined ? adminNote : existing.adminNote ?? null;
 
-  db.prepare(
-    'update print_orders set status = ?, admin_note = ?, updated_at = ? where id = ?'
-  ).run(status, nextNote, updatedAt, orderId);
+  if (!isSupabaseConfigured()) {
+    return mutateJsonState((state) => {
+      const order = state.orders.find((o) => o.id === orderId);
+      if (!order) return null;
+      order.status = status;
+      if (adminNote !== undefined) {
+        order.adminNote = adminNote || undefined;
+      }
+      order.updatedAt = updatedAt;
+      return order;
+    });
+  }
 
-  return getOrderByIdFromDb(orderId);
+  const patchPayload: Record<string, unknown> = { status, updated_at: updatedAt };
+  if (adminNote !== undefined) {
+    patchPayload.admin_note = adminNote || null;
+  }
+
+  const rows = await supabaseRest<Array<Record<string, unknown>>>(
+    `print_orders?id=eq.${encodeURIComponent(orderId)}`,
+    {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(patchPayload),
+    }
+  );
+  return rows[0] ? mapSupabaseOrderRow(rows[0]) : null;
+}
+
+export async function clearAllOrdersInDb(): Promise<void> {
+  const existing = await getAllOrdersFromDb();
+  for (const order of existing) {
+    for (const meta of order.fileStorage) {
+      await deletePrivateFile('pdfs', meta.storageKey).catch(() => undefined);
+    }
+    await deletePrivateFile('proofs', order.proofStorageKey).catch(() => undefined);
+  }
+
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      state.orders = [];
+    });
+    return;
+  }
+
+  await supabaseRest('print_orders?id=neq.__none__', { method: 'DELETE' });
+}
+
+// ---------------------------------------------------------------------------
+// Private File Storage Operations (Local disk /tmp or Supabase Buckets)
+// ---------------------------------------------------------------------------
+export async function savePrivateFile(
+  kind: PrivateBucketKind,
+  storageKey: string,
+  buffer: Buffer,
+  mimeType: string
+): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await ensureLocalDirs();
+    const dest = safeResolvePrivatePath(
+      path.join(SERVER_CONFIG.privateStorageDir, kind),
+      storageKey
+    );
+    await fs.writeFile(dest, buffer);
+    return;
+  }
+
+  const bucket = SUPABASE_BUCKETS[kind];
+  await ensureSupabaseBucket(bucket);
+  const res = await fetch(
+    `${SERVER_CONFIG.supabaseUrl}/storage/v1/object/${bucket}/${encodeURIComponent(
+      storageKey
+    )}`,
+    {
+      method: 'POST',
+      headers: {
+        apikey: SERVER_CONFIG.supabaseServiceKey,
+        Authorization: `Bearer ${SERVER_CONFIG.supabaseServiceKey}`,
+        'Content-Type': mimeType,
+        'x-upsert': 'true',
+      },
+      body: new Uint8Array(buffer),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`Supabase Storage upload failed (${res.status}).`);
+  }
+}
+
+export async function readPrivateFile(
+  kind: PrivateBucketKind,
+  storageKey: string
+): Promise<Buffer> {
+  if (!isSupabaseConfigured()) {
+    const filePath = safeResolvePrivatePath(
+      path.join(SERVER_CONFIG.privateStorageDir, kind),
+      storageKey
+    );
+    return fs.readFile(filePath);
+  }
+
+  const bucket = SUPABASE_BUCKETS[kind];
+  const res = await fetch(
+    `${SERVER_CONFIG.supabaseUrl}/storage/v1/object/${bucket}/${encodeURIComponent(
+      storageKey
+    )}`,
+    {
+      headers: {
+        apikey: SERVER_CONFIG.supabaseServiceKey,
+        Authorization: `Bearer ${SERVER_CONFIG.supabaseServiceKey}`,
+      },
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`Storage read failed (${res.status}).`);
+  }
+  const arrayBuf = await res.arrayBuffer();
+  return Buffer.from(arrayBuf);
+}
+
+export async function deletePrivateFile(
+  kind: PrivateBucketKind,
+  storageKey: string
+): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    const filePath = safeResolvePrivatePath(
+      path.join(SERVER_CONFIG.privateStorageDir, kind),
+      storageKey
+    );
+    await fs.unlink(filePath).catch(() => undefined);
+    return;
+  }
+
+  const bucket = SUPABASE_BUCKETS[kind];
+  await fetch(
+    `${SERVER_CONFIG.supabaseUrl}/storage/v1/object/${bucket}/${encodeURIComponent(
+      storageKey
+    )}`,
+    {
+      method: 'DELETE',
+      headers: {
+        apikey: SERVER_CONFIG.supabaseServiceKey,
+        Authorization: `Bearer ${SERVER_CONFIG.supabaseServiceKey}`,
+      },
+    }
+  ).catch(() => undefined);
+}
+
+// ---------------------------------------------------------------------------
+// Admin Sessions & Login Rate Limiting Persistence
+// ---------------------------------------------------------------------------
+export async function getAdminSessionFromDb(
+  tokenHash: string
+): Promise<AdminSessionRecord | null> {
+  if (!isSupabaseConfigured()) {
+    const state = await readJsonState();
+    return state.sessions[tokenHash] ?? null;
+  }
+
+  const rows = await supabaseRest<Array<Record<string, unknown>>>(
+    `admin_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}&select=*`
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    tokenHash: String(row.token_hash),
+    username: String(row.username),
+    role: 'admin',
+    createdAt: Number(row.created_at),
+    expiresAt: Number(row.expires_at),
+    userAgent: String(row.user_agent ?? ''),
+  };
+}
+
+export async function saveAdminSessionInDb(
+  session: AdminSessionRecord
+): Promise<void> {
+  const now = Date.now();
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      for (const [k, s] of Object.entries(state.sessions)) {
+        if (s.expiresAt <= now) delete state.sessions[k];
+      }
+      state.sessions[session.tokenHash] = session;
+    });
+    return;
+  }
+
+  await supabaseRest(`admin_sessions?expires_at=lte.${now}`, {
+    method: 'DELETE',
+  }).catch(() => undefined);
+
+  await supabaseRest('admin_sessions', {
+    method: 'POST',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({
+      token_hash: session.tokenHash,
+      username: session.username,
+      role: session.role,
+      created_at: session.createdAt,
+      expires_at: session.expiresAt,
+      user_agent: session.userAgent,
+    }),
+  });
+}
+
+export async function deleteAdminSessionFromDb(tokenHash: string): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      delete state.sessions[tokenHash];
+    });
+    return;
+  }
+
+  await supabaseRest(
+    `admin_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+    { method: 'DELETE' }
+  ).catch(() => undefined);
+}
+
+export async function getRateLimitRecord(
+  rateKey: string
+): Promise<RateLimitRecord | null> {
+  if (!isSupabaseConfigured()) {
+    const state = await readJsonState();
+    return state.rateLimits[rateKey] ?? null;
+  }
+
+  const rows = await supabaseRest<Array<Record<string, unknown>>>(
+    `login_rate_limits?rate_key=eq.${encodeURIComponent(rateKey)}&select=*`
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    attempts: Number(row.attempts),
+    windowStart: Number(row.window_start),
+    lockedUntil: Number(row.locked_until),
+  };
+}
+
+export async function upsertRateLimitRecord(
+  rateKey: string,
+  record: RateLimitRecord
+): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      state.rateLimits[rateKey] = record;
+    });
+    return;
+  }
+
+  await supabaseRest('login_rate_limits?on_conflict=rate_key', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({
+      rate_key: rateKey,
+      attempts: record.attempts,
+      window_start: record.windowStart,
+      locked_until: record.lockedUntil,
+    }),
+  });
+}
+
+export async function clearRateLimitRecords(rateKeys: string[]): Promise<void> {
+  if (!isSupabaseConfigured()) {
+    await mutateJsonState((state) => {
+      for (const k of rateKeys) delete state.rateLimits[k];
+    });
+    return;
+  }
+
+  for (const k of rateKeys) {
+    await supabaseRest(
+      `login_rate_limits?rate_key=eq.${encodeURIComponent(k)}`,
+      { method: 'DELETE' }
+    ).catch(() => undefined);
+  }
 }
 
 export function toAdminOrderDto(order: StoredOrderRow): PrintOrder & {
@@ -537,5 +964,3 @@ export function toAdminOrderDto(order: StoredOrderRow): PrintOrder & {
     pdfDownloadUrls,
   };
 }
-
-seedDefaultsIfEmpty();

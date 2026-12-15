@@ -1,5 +1,5 @@
--- Kopiqo Production Schema (Supabase / PostgreSQL + Storage Buckets)
--- Mirror of localStorage fallback data contracts in src/types/kopiqo.ts
+-- Kopiqo Production Schema for Supabase (PostgreSQL + Private Storage Buckets)
+-- Run this SQL once in Supabase SQL Editor, then set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Vercel.
 
 create table if not exists public.pricing_configs (
   id text primary key default 'default-campus-pricing',
@@ -15,7 +15,9 @@ create table if not exists public.pricing_configs (
   free_delivery_threshold numeric(8,2) not null default 120.00,
   upi_id text not null default 'kopiqo.campus@upi',
   upi_payee_name text not null default 'Kopiqo Campus Print',
-  payment_qr_url text, -- Admin-uploaded static QR image in 'payment-qr' bucket
+  payment_qr_key text,
+  payment_qr_mime text,
+  payment_qr_filename text,
   payment_qr_note text,
   updated_at timestamptz not null default now()
 );
@@ -25,7 +27,7 @@ create table if not exists public.delivery_slots (
   label text not null,
   subtitle text not null default '',
   delivery_window text not null,
-  cutoff_time text not null, -- HH:mm 24h
+  cutoff_time text not null,
   slot_period text not null default 'morning' check (slot_period in ('morning', 'evening')),
   max_orders integer not null default 40,
   enabled boolean not null default true,
@@ -34,25 +36,29 @@ create table if not exists public.delivery_slots (
 );
 
 create table if not exists public.print_orders (
-  id uuid primary key default gen_random_uuid(),
+  id text primary key,
   reference_id text unique not null,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   student_name text not null,
   phone text not null,
   drop_type text not null check (drop_type in ('PG', 'Uni')),
-  drop_location text not null, -- For 'Uni', must be 'LC1' or 'LC2' with morning slot
+  drop_location text not null,
   delivery_note text,
-  slot_id text not null references public.delivery_slots(id),
+  slot_id text not null,
   slot_label_snapshot text not null,
   slot_window_snapshot text not null,
   spec_mode text not null check (spec_mode in ('per_order', 'per_file')),
-  files jsonb not null,
+  files_json jsonb not null,
+  file_storage_json jsonb not null,
   total_pages integer not null,
   total_sheets integer not null,
-  bill jsonb not null,
-  payment_proof_url text not null, -- Supabase Storage path in 'payment-proofs'
-  payment_utr text,
+  bill_json jsonb not null,
+  proof_storage_key text not null,
+  proof_file_name text not null,
+  proof_mime_type text not null,
+  proof_size_bytes integer not null,
+  proof_utr text,
   disclaimer_accepted boolean not null default false,
   status text not null default 'Pending Verification' check (
     status in (
@@ -63,10 +69,32 @@ create table if not exists public.print_orders (
       'Rejected - Fake/Invalid Proof'
     )
   ),
-  admin_note text
+  admin_note text,
+  student_access_token_hash text not null
 );
 
--- Storage Buckets:
--- 1. 'print-pdfs' (private): student PDF uploads
--- 2. 'payment-proofs' (private): student UPI payment screenshots
--- 3. 'payment-qr' (public read, admin write): Admin-uploaded static payment QR image
+create table if not exists public.admin_sessions (
+  token_hash text primary key,
+  username text not null,
+  role text not null default 'admin',
+  created_at bigint not null,
+  expires_at bigint not null,
+  user_agent text
+);
+
+create table if not exists public.login_rate_limits (
+  rate_key text primary key,
+  attempts integer not null,
+  window_start bigint not null,
+  locked_until bigint not null
+);
+
+-- Enable RLS (Server uses SUPABASE_SERVICE_ROLE_KEY strictly on backend; anon key has no access)
+alter table public.pricing_configs enable row level security;
+alter table public.delivery_slots enable row level security;
+alter table public.print_orders enable row level security;
+alter table public.admin_sessions enable row level security;
+alter table public.login_rate_limits enable row level security;
+
+-- Private Storage Buckets created automatically or via Storage Dashboard:
+-- 'print-pdfs', 'payment-proofs', 'payment-qr'

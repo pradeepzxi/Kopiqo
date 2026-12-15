@@ -184,4 +184,8 @@ export interface AdminSessionInfo {
   authenticated: boolean;
   username?: string;
   role?: 'admin';
+  persistence?: {
+    mode: 'supabase' | 'local-file' | 'ephemeral-tmp';
+    persistent: boolean;
+  };
 }

@@ -1,7 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import type {
   DeliverySlot,
@@ -11,23 +9,23 @@ import type {
 import { SERVER_CONFIG, isAdminAuthConfigured } from '../config';
 import {
   DEFAULT_SERVER_PRICING,
-  DEFAULT_SERVER_SLOTS,
-  db,
+  clearAllOrdersInDb,
+  deletePrivateFile,
   deleteSlotInDb,
   getAllOrdersFromDb,
   getOrderByIdFromDb,
+  getPersistenceInfo,
   getPricingFromDb,
   getSlotsFromDb,
+  readPrivateFile,
+  resetSlotsInDb,
+  savePricingInDb,
+  savePrivateFile,
   toAdminOrderDto,
   updateOrderStatusInDb,
   upsertSlotInDb,
-  savePricingInDb,
 } from '../db';
-import {
-  MAX_IMAGE_BYTES,
-  safeResolvePrivatePath,
-  validateRasterImageBuffer,
-} from '../fileSecurity';
+import { MAX_IMAGE_BYTES, validateRasterImageBuffer } from '../fileSecurity';
 import {
   authenticateAdminCredentials,
   checkLoginRateLimit,
@@ -56,57 +54,77 @@ const VALID_STATUSES = new Set<OrderStatus>([
   'Rejected - Fake/Invalid Proof',
 ]);
 
-// POST /api/admin/login — Public login endpoint with strict rate-limiting & scrypt auth
-router.post('/login', (req: Request, res: Response) => {
-  if (!isAdminAuthConfigured()) {
-    res.status(503).json({
-      error:
-        'Admin credentials are not configured in server environment variables.',
-    });
-    return;
+router.post(
+  '/login',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (!isAdminAuthConfigured()) {
+        res.status(503).json({
+          error:
+            'Admin credentials are not configured in server environment variables.',
+        });
+        return;
+      }
+
+      const username = String(req.body?.username || '').trim();
+      const password = String(req.body?.password || '');
+      const ip = getClientIp(req);
+
+      const rateStatus = await checkLoginRateLimit(ip, username);
+      if (!rateStatus.allowed) {
+        res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
+        res.status(429).json({
+          error: `Too many failed login attempts. Try again in ${Math.ceil(
+            rateStatus.retryAfterSeconds / 60
+          )} minute(s).`,
+        });
+        return;
+      }
+
+      if (
+        !username ||
+        !password ||
+        !authenticateAdminCredentials(username, password)
+      ) {
+        await recordFailedLoginAttempt(ip, username);
+        res.status(401).json({ error: 'Invalid admin credentials.' });
+        return;
+      }
+
+      await clearLoginRateLimit(ip, username);
+      const rawToken = await createAdminSession(
+        username,
+        String(req.headers['user-agent'] || '')
+      );
+      const maxAgeSeconds = Math.floor(SERVER_CONFIG.sessionTtlMs / 1000);
+      res.setHeader(
+        'Set-Cookie',
+        formatSessionCookie(rawToken, req, maxAgeSeconds)
+      );
+      res.json({
+        authenticated: true,
+        username,
+        role: 'admin',
+      });
+    } catch (err) {
+      next(err);
+    }
   }
+);
 
-  const username = String(req.body?.username || '').trim();
-  const password = String(req.body?.password || '');
-  const ip = getClientIp(req);
-
-  const rateStatus = checkLoginRateLimit(ip, username);
-  if (!rateStatus.allowed) {
-    res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
-    res.status(429).json({
-      error: `Too many failed login attempts. Try again in ${Math.ceil(
-        rateStatus.retryAfterSeconds / 60
-      )} minute(s).`,
-    });
-    return;
+router.post(
+  '/logout',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const token = getCookieToken(req);
+      await destroyAdminSession(token);
+      res.setHeader('Set-Cookie', formatSessionCookie('', req, 0));
+      res.json({ authenticated: false });
+    } catch (err) {
+      next(err);
+    }
   }
-
-  if (!username || !password || !authenticateAdminCredentials(username, password)) {
-    recordFailedLoginAttempt(ip, username);
-    res.status(401).json({ error: 'Invalid admin credentials.' });
-    return;
-  }
-
-  clearLoginRateLimit(ip, username);
-  const rawToken = createAdminSession(
-    username,
-    String(req.headers['user-agent'] || '')
-  );
-  const maxAgeSeconds = Math.floor(SERVER_CONFIG.sessionTtlMs / 1000);
-  res.setHeader('Set-Cookie', formatSessionCookie(rawToken, req, maxAgeSeconds));
-  res.json({
-    authenticated: true,
-    username,
-    role: 'admin',
-  });
-});
-
-router.post('/logout', (req: Request, res: Response) => {
-  const token = getCookieToken(req);
-  destroyAdminSession(token);
-  res.setHeader('Set-Cookie', formatSessionCookie('', req, 0));
-  res.json({ authenticated: false });
-});
+);
 
 // All endpoints below require a valid authenticated Admin session (401/403 otherwise)
 router.use(requireAdminAuth);
@@ -116,69 +134,69 @@ router.get('/session', (req: Request, res: Response) => {
     authenticated: true,
     username: req.admin!.username,
     role: req.admin!.role,
+    persistence: getPersistenceInfo(),
   });
 });
 
-router.get('/orders', (_req: Request, res: Response) => {
-  const orders = getAllOrdersFromDb().map(toAdminOrderDto);
-  res.json({ orders });
+router.get('/orders', async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const orders = (await getAllOrdersFromDb()).map(toAdminOrderDto);
+    res.json({ orders });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.patch('/orders/:orderId/status', (req: Request, res: Response) => {
-  const orderId = String(req.params.orderId || '');
-  const status = req.body?.status as OrderStatus;
-  if (!VALID_STATUSES.has(status)) {
-    res.status(400).json({ error: 'Invalid order status value.' });
-    return;
-  }
+router.patch(
+  '/orders/:orderId/status',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const orderId = String(req.params.orderId || '');
+      const status = req.body?.status as OrderStatus;
+      if (!VALID_STATUSES.has(status)) {
+        res.status(400).json({ error: 'Invalid order status value.' });
+        return;
+      }
 
-  const adminNote =
-    req.body?.adminNote !== undefined
-      ? String(req.body.adminNote).trim().slice(0, 400)
-      : undefined;
+      const adminNote =
+        req.body?.adminNote !== undefined
+          ? String(req.body.adminNote).trim().slice(0, 400)
+          : undefined;
 
-  const updated = updateOrderStatusInDb(orderId, status, adminNote);
-  if (!updated) {
-    res.status(404).json({ error: 'Order not found.' });
-    return;
-  }
+      const updated = await updateOrderStatusInDb(orderId, status, adminNote);
+      if (!updated) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
 
-  res.json({ order: toAdminOrderDto(updated) });
-});
-
-router.delete('/orders', async (_req: Request, res: Response) => {
-  const orders = getAllOrdersFromDb();
-  for (const order of orders) {
-    for (const f of order.fileStorage) {
-      const p = safeResolvePrivatePath(
-        path.join(SERVER_CONFIG.privateStorageDir, 'pdfs'),
-        f.storageKey
-      );
-      await fs.unlink(p).catch(() => undefined);
+      res.json({ order: toAdminOrderDto(updated) });
+    } catch (err) {
+      next(err);
     }
-    const proofPath = safeResolvePrivatePath(
-      path.join(SERVER_CONFIG.privateStorageDir, 'proofs'),
-      order.proofStorageKey
-    );
-    await fs.unlink(proofPath).catch(() => undefined);
   }
-  db.prepare('delete from print_orders').run();
-  res.json({ orders: [] });
-});
+);
+
+router.delete(
+  '/orders',
+  async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      await clearAllOrdersInDb();
+      res.json({ orders: [] });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 router.get('/orders/:orderId/proof', async (req: Request, res: Response) => {
-  const order = getOrderByIdFromDb(String(req.params.orderId || ''));
+  const order = await getOrderByIdFromDb(String(req.params.orderId || ''));
   if (!order) {
     res.status(404).json({ error: 'Order not found.' });
     return;
   }
 
   try {
-    const proofPath = safeResolvePrivatePath(
-      path.join(SERVER_CONFIG.privateStorageDir, 'proofs'),
-      order.proofStorageKey
-    );
-    const bytes = await fs.readFile(proofPath);
+    const bytes = await readPrivateFile('proofs', order.proofStorageKey);
     res.setHeader('Content-Type', order.proofMimeType);
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', 'sandbox');
@@ -191,7 +209,7 @@ router.get('/orders/:orderId/proof', async (req: Request, res: Response) => {
 router.get(
   '/orders/:orderId/pdfs/:fileId',
   async (req: Request, res: Response) => {
-    const order = getOrderByIdFromDb(String(req.params.orderId || ''));
+    const order = await getOrderByIdFromDb(String(req.params.orderId || ''));
     if (!order) {
       res.status(404).json({ error: 'Order not found.' });
       return;
@@ -205,11 +223,7 @@ router.get(
     }
 
     try {
-      const pdfPath = safeResolvePrivatePath(
-        path.join(SERVER_CONFIG.privateStorageDir, 'pdfs'),
-        meta.storageKey
-      );
-      const bytes = await fs.readFile(pdfPath);
+      const bytes = await readPrivateFile('pdfs', meta.storageKey);
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader(
         'Content-Disposition',
@@ -223,147 +237,163 @@ router.get(
   }
 );
 
-function parseBoundedNumber(value: unknown, min: number, max: number): number | null {
+function parseBoundedNumber(
+  value: unknown,
+  min: number,
+  max: number
+): number | null {
   const n = Number(value);
   if (!Number.isFinite(n) || n < min || n > max) return null;
   return Math.round(n * 100) / 100;
 }
 
-router.put('/pricing', (req: Request, res: Response) => {
-  const body = (req.body || {}) as Record<string, unknown>;
-  const bwSingleRate = parseBoundedNumber(body.bwSingleRate, 0, 500);
-  const bwDuplexRate = parseBoundedNumber(body.bwDuplexRate, 0, 500);
-  const colorSingleRate = parseBoundedNumber(body.colorSingleRate, 0, 1000);
-  const colorDuplexRate = parseBoundedNumber(body.colorDuplexRate, 0, 1000);
-  const a3Multiplier = parseBoundedNumber(body.a3Multiplier, 1, 20);
-  const deliveryFee = parseBoundedNumber(body.deliveryFee, 0, 500);
-  const freeDeliveryThreshold = parseBoundedNumber(
-    body.freeDeliveryThreshold,
-    0,
-    10000
-  );
+router.put('/pricing', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const bwSingleRate = parseBoundedNumber(body.bwSingleRate, 0, 500);
+    const bwDuplexRate = parseBoundedNumber(body.bwDuplexRate, 0, 500);
+    const colorSingleRate = parseBoundedNumber(body.colorSingleRate, 0, 1000);
+    const colorDuplexRate = parseBoundedNumber(body.colorDuplexRate, 0, 1000);
+    const a3Multiplier = parseBoundedNumber(body.a3Multiplier, 1, 20);
+    const deliveryFee = parseBoundedNumber(body.deliveryFee, 0, 500);
+    const freeDeliveryThreshold = parseBoundedNumber(
+      body.freeDeliveryThreshold,
+      0,
+      10000
+    );
 
-  const bindingRaw = (body.bindingPrices || {}) as Record<string, unknown>;
-  const staple = parseBoundedNumber(bindingRaw.staple ?? 0, 0, 500);
-  const spiral = parseBoundedNumber(bindingRaw.spiral ?? 0, 0, 1000);
-  const folder = parseBoundedNumber(bindingRaw.folder ?? 0, 0, 1000);
+    const bindingRaw = (body.bindingPrices || {}) as Record<string, unknown>;
+    const staple = parseBoundedNumber(bindingRaw.staple ?? 0, 0, 500);
+    const spiral = parseBoundedNumber(bindingRaw.spiral ?? 0, 0, 1000);
+    const folder = parseBoundedNumber(bindingRaw.folder ?? 0, 0, 1000);
 
-  if (
-    bwSingleRate === null ||
-    bwDuplexRate === null ||
-    colorSingleRate === null ||
-    colorDuplexRate === null ||
-    a3Multiplier === null ||
-    deliveryFee === null ||
-    freeDeliveryThreshold === null ||
-    staple === null ||
-    spiral === null ||
-    folder === null
-  ) {
-    res.status(400).json({ error: 'Invalid numeric pricing configuration value.' });
-    return;
+    if (
+      bwSingleRate === null ||
+      bwDuplexRate === null ||
+      colorSingleRate === null ||
+      colorDuplexRate === null ||
+      a3Multiplier === null ||
+      deliveryFee === null ||
+      freeDeliveryThreshold === null ||
+      staple === null ||
+      spiral === null ||
+      folder === null
+    ) {
+      res
+        .status(400)
+        .json({ error: 'Invalid numeric pricing configuration value.' });
+      return;
+    }
+
+    const nextCfg: PricingConfig = {
+      id: 'default-campus-pricing',
+      bwSingleRate,
+      bwDuplexRate,
+      colorSingleRate,
+      colorDuplexRate,
+      duplexBillingMode:
+        body.duplexBillingMode === 'per_page' ? 'per_page' : 'per_sheet',
+      a3Multiplier,
+      bindingPrices: {
+        none: 0,
+        staple,
+        spiral,
+        folder,
+      },
+      bindingBillingMode:
+        body.bindingBillingMode === 'per_order' ? 'per_order' : 'per_copy',
+      deliveryFee,
+      freeDeliveryThreshold,
+      upiId: String(body.upiId || '').trim().slice(0, 100),
+      upiPayeeName: String(body.upiPayeeName || '').trim().slice(0, 100),
+      paymentQrNote: String(body.paymentQrNote || '').trim().slice(0, 240),
+      updatedAt: new Date().toISOString(),
+    };
+
+    await savePricingInDb(nextCfg);
+    const { qrInfo: _qr, ...savedPublic } = await getPricingFromDb();
+    res.json({ pricing: savedPublic });
+  } catch (err) {
+    next(err);
   }
-
-  const next: PricingConfig = {
-    id: 'default-campus-pricing',
-    bwSingleRate,
-    bwDuplexRate,
-    colorSingleRate,
-    colorDuplexRate,
-    duplexBillingMode:
-      body.duplexBillingMode === 'per_page' ? 'per_page' : 'per_sheet',
-    a3Multiplier,
-    bindingPrices: {
-      none: 0,
-      staple,
-      spiral,
-      folder,
-    },
-    bindingBillingMode:
-      body.bindingBillingMode === 'per_order' ? 'per_order' : 'per_copy',
-    deliveryFee,
-    freeDeliveryThreshold,
-    upiId: String(body.upiId || '').trim().slice(0, 100),
-    upiPayeeName: String(body.upiPayeeName || '').trim().slice(0, 100),
-    paymentQrNote: String(body.paymentQrNote || '').trim().slice(0, 240),
-    updatedAt: new Date().toISOString(),
-  };
-
-  savePricingInDb(next);
-  const { qrInfo: _qr, ...savedPublic } = getPricingFromDb();
-  res.json({ pricing: savedPublic });
 });
 
-router.post('/pricing/reset', (_req: Request, res: Response) => {
-  savePricingInDb(DEFAULT_SERVER_PRICING);
-  const { qrInfo: _qr, ...savedPublic } = getPricingFromDb();
-  res.json({ pricing: savedPublic });
-});
+router.post(
+  '/pricing/reset',
+  async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      await savePricingInDb(DEFAULT_SERVER_PRICING);
+      const { qrInfo: _qr, ...savedPublic } = await getPricingFromDb();
+      res.json({ pricing: savedPublic });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 router.post(
   '/payment-qr',
   qrUpload.single('qrImage'),
-  async (req: Request, res: Response) => {
-    const file = req.file;
-    if (!file) {
-      res.status(400).json({ error: 'Upload a PNG, JPG, or WEBP QR image.' });
-      return;
-    }
-
-    let validated: ReturnType<typeof validateRasterImageBuffer>;
+  async (req: Request, res: Response, next: NextFunction) => {
     try {
-      validated = validateRasterImageBuffer(file.buffer, file.originalname);
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Invalid QR image file.',
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Upload a PNG, JPG, or WEBP QR image.' });
+        return;
+      }
+
+      let validated: ReturnType<typeof validateRasterImageBuffer>;
+      try {
+        validated = validateRasterImageBuffer(file.buffer, file.originalname);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid QR image file.',
+        });
+        return;
+      }
+
+      const current = await getPricingFromDb();
+      const oldKey = current.qrInfo.key;
+      const newKey = `payment-qr-${crypto.randomUUID()}.${validated.ext}`;
+
+      await savePrivateFile('qr', newKey, file.buffer, validated.mimeType);
+      await savePricingInDb(current, {
+        key: newKey,
+        mime: validated.mimeType,
+        fileName: validated.sanitizedName,
       });
-      return;
+
+      if (oldKey) {
+        await deletePrivateFile('qr', oldKey);
+      }
+
+      const { qrInfo: _qr, ...savedPublic } = await getPricingFromDb();
+      res.json({ pricing: savedPublic });
+    } catch (err) {
+      next(err);
     }
-
-    const current = getPricingFromDb();
-    const oldKey = current.qrInfo.key;
-    const newKey = `payment-qr-${crypto.randomUUID()}.${validated.ext}`;
-    const destPath = safeResolvePrivatePath(
-      path.join(SERVER_CONFIG.privateStorageDir, 'qr'),
-      newKey
-    );
-
-    await fs.writeFile(destPath, file.buffer);
-    savePricingInDb(current, {
-      key: newKey,
-      mime: validated.mimeType,
-      fileName: validated.sanitizedName,
-    });
-
-    if (oldKey) {
-      const oldPath = safeResolvePrivatePath(
-        path.join(SERVER_CONFIG.privateStorageDir, 'qr'),
-        oldKey
-      );
-      await fs.unlink(oldPath).catch(() => undefined);
-    }
-
-    const { qrInfo: _qr, ...savedPublic } = getPricingFromDb();
-    res.json({ pricing: savedPublic });
   }
 );
 
-router.delete('/payment-qr', async (_req: Request, res: Response) => {
-  const current = getPricingFromDb();
-  const oldKey = current.qrInfo.key;
-  savePricingInDb(current, null);
+router.delete(
+  '/payment-qr',
+  async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const current = await getPricingFromDb();
+      const oldKey = current.qrInfo.key;
+      await savePricingInDb(current, null);
 
-  if (oldKey) {
-    const oldPath = safeResolvePrivatePath(
-      path.join(SERVER_CONFIG.privateStorageDir, 'qr'),
-      oldKey
-    );
-    await fs.unlink(oldPath).catch(() => undefined);
+      if (oldKey) {
+        await deletePrivateFile('qr', oldKey);
+      }
+
+      const { qrInfo: _qr, ...savedPublic } = await getPricingFromDb();
+      res.json({ pricing: savedPublic });
+    } catch (err) {
+      next(err);
+    }
   }
-
-  const { qrInfo: _qr, ...savedPublic } = getPricingFromDb();
-  res.json({ pricing: savedPublic });
-});
+);
 
 function validateSlotInput(raw: unknown): DeliverySlot | null {
   const input = (raw || {}) as Record<string, unknown>;
@@ -404,51 +434,73 @@ function validateSlotInput(raw: unknown): DeliverySlot | null {
   };
 }
 
-router.post('/slots', (req: Request, res: Response) => {
-  const slot = validateSlotInput(req.body);
-  if (!slot) {
-    res.status(400).json({ error: 'Invalid delivery slot payload.' });
-    return;
+router.post('/slots', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const slot = validateSlotInput(req.body);
+    if (!slot) {
+      res.status(400).json({ error: 'Invalid delivery slot payload.' });
+      return;
+    }
+    await upsertSlotInDb(slot);
+    res.json({ slots: await getSlotsFromDb() });
+  } catch (err) {
+    next(err);
   }
-  upsertSlotInDb(slot);
-  res.json({ slots: getSlotsFromDb() });
 });
 
-router.put('/slots/:slotId', (req: Request, res: Response) => {
-  const slot = validateSlotInput({
-    ...(req.body || {}),
-    id: req.params.slotId,
-  });
-  if (!slot) {
-    res.status(400).json({ error: 'Invalid delivery slot payload.' });
-    return;
+router.put(
+  '/slots/:slotId',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const slot = validateSlotInput({
+        ...(req.body || {}),
+        id: req.params.slotId,
+      });
+      if (!slot) {
+        res.status(400).json({ error: 'Invalid delivery slot payload.' });
+        return;
+      }
+      await upsertSlotInDb(slot);
+      res.json({ slots: await getSlotsFromDb() });
+    } catch (err) {
+      next(err);
+    }
   }
-  upsertSlotInDb(slot);
-  res.json({ slots: getSlotsFromDb() });
-});
+);
 
-router.delete('/slots/:slotId', (req: Request, res: Response) => {
-  const current = getSlotsFromDb();
-  if (current.length <= 1) {
-    res
-      .status(400)
-      .json({ error: 'At least one delivery slot must remain configured.' });
-    return;
+router.delete(
+  '/slots/:slotId',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const current = await getSlotsFromDb();
+      if (current.length <= 1) {
+        res
+          .status(400)
+          .json({ error: 'At least one delivery slot must remain configured.' });
+        return;
+      }
+      const deleted = await deleteSlotInDb(String(req.params.slotId || ''));
+      if (!deleted) {
+        res.status(404).json({ error: 'Slot not found.' });
+        return;
+      }
+      res.json({ slots: await getSlotsFromDb() });
+    } catch (err) {
+      next(err);
+    }
   }
-  const deleted = deleteSlotInDb(String(req.params.slotId || ''));
-  if (!deleted) {
-    res.status(404).json({ error: 'Slot not found.' });
-    return;
-  }
-  res.json({ slots: getSlotsFromDb() });
-});
+);
 
-router.post('/slots/reset', (_req: Request, res: Response) => {
-  db.prepare('delete from delivery_slots').run();
-  for (const slot of DEFAULT_SERVER_SLOTS) {
-    upsertSlotInDb(slot);
+router.post(
+  '/slots/reset',
+  async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const slots = await resetSlotsInDb();
+      res.json({ slots });
+    } catch (err) {
+      next(err);
+    }
   }
-  res.json({ slots: getSlotsFromDb() });
-});
+);
 
 export default router;

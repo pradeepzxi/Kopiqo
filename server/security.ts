@@ -6,7 +6,14 @@ import {
   isAdminAuthConfigured,
   verifyScryptPassword,
 } from './config';
-import { db } from './db';
+import {
+  clearRateLimitRecords,
+  deleteAdminSessionFromDb,
+  getAdminSessionFromDb,
+  getRateLimitRecord,
+  saveAdminSessionInDb,
+  upsertRateLimitRecord,
+} from './db';
 
 export interface AuthenticatedAdmin {
   username: string;
@@ -68,66 +75,63 @@ export function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
-export function checkLoginRateLimit(
+export async function checkLoginRateLimit(
   ip: string,
   username: string
-): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+): Promise<{ allowed: true } | { allowed: false; retryAfterSeconds: number }> {
   const now = Date.now();
   const keys = [`ip:${ip}`, `ip_user:${ip}:${username.toLowerCase()}`];
 
   for (const rateKey of keys) {
-    const row = db
-      .prepare('select * from login_rate_limits where rate_key = ?')
-      .get(rateKey) as
-      | { attempts: number; window_start: number; locked_until: number }
-      | undefined;
-
-    if (row && row.locked_until > now) {
+    const row = await getRateLimitRecord(rateKey);
+    if (row && row.lockedUntil > now) {
       return {
         allowed: false,
-        retryAfterSeconds: Math.max(1, Math.ceil((row.locked_until - now) / 1000)),
+        retryAfterSeconds: Math.max(1, Math.ceil((row.lockedUntil - now) / 1000)),
       };
     }
   }
   return { allowed: true };
 }
 
-export function recordFailedLoginAttempt(ip: string, username: string): void {
+export async function recordFailedLoginAttempt(
+  ip: string,
+  username: string
+): Promise<void> {
   const now = Date.now();
   const keys = [`ip:${ip}`, `ip_user:${ip}:${username.toLowerCase()}`];
 
   for (const rateKey of keys) {
-    const row = db
-      .prepare('select * from login_rate_limits where rate_key = ?')
-      .get(rateKey) as
-      | { attempts: number; window_start: number; locked_until: number }
-      | undefined;
-
-    if (!row || now - row.window_start > SERVER_CONFIG.loginWindowMs) {
-      db.prepare(
-        `insert into login_rate_limits (rate_key, attempts, window_start, locked_until)
-         values (?, 1, ?, 0)
-         on conflict(rate_key) do update set attempts = 1, window_start = excluded.window_start, locked_until = 0`
-      ).run(rateKey, now);
+    const row = await getRateLimitRecord(rateKey);
+    if (!row || now - row.windowStart > SERVER_CONFIG.loginWindowMs) {
+      await upsertRateLimitRecord(rateKey, {
+        attempts: 1,
+        windowStart: now,
+        lockedUntil: 0,
+      });
     } else {
       const nextAttempts = row.attempts + 1;
       const lockedUntil =
         nextAttempts >= SERVER_CONFIG.loginMaxFailures
           ? now + SERVER_CONFIG.loginWindowMs
           : 0;
-
-      db.prepare(
-        'update login_rate_limits set attempts = ?, locked_until = ? where rate_key = ?'
-      ).run(nextAttempts, lockedUntil, rateKey);
+      await upsertRateLimitRecord(rateKey, {
+        attempts: nextAttempts,
+        windowStart: row.windowStart,
+        lockedUntil,
+      });
     }
   }
 }
 
-export function clearLoginRateLimit(ip: string, username: string): void {
-  db.prepare('delete from login_rate_limits where rate_key in (?, ?)').run(
+export async function clearLoginRateLimit(
+  ip: string,
+  username: string
+): Promise<void> {
+  await clearRateLimitRecords([
     `ip:${ip}`,
-    `ip_user:${ip}:${username.toLowerCase()}`
-  );
+    `ip_user:${ip}:${username.toLowerCase()}`,
+  ]);
 }
 
 export function authenticateAdminCredentials(
@@ -142,7 +146,6 @@ export function authenticateAdminCredentials(
     expectedUserBuf.length === candidateUserBuf.length &&
     crypto.timingSafeEqual(expectedUserBuf, candidateUserBuf);
 
-  // Always run scrypt verification to prevent username enumeration via timing
   const passwordMatches = verifyScryptPassword(
     password,
     SERVER_CONFIG.adminPasswordHash
@@ -151,28 +154,34 @@ export function authenticateAdminCredentials(
   return usernameMatches && passwordMatches;
 }
 
-export function createAdminSession(username: string, userAgent: string): string {
+export async function createAdminSession(
+  username: string,
+  userAgent: string
+): Promise<string> {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
   const now = Date.now();
   const expiresAt = now + SERVER_CONFIG.sessionTtlMs;
 
-  // Prune expired sessions opportunistically
-  db.prepare('delete from admin_sessions where expires_at <= ?').run(now);
-
-  db.prepare(
-    `insert into admin_sessions (token_hash, username, role, created_at, expires_at, user_agent)
-     values (?, ?, 'admin', ?, ?, ?)`
-  ).run(tokenHash, username, now, expiresAt, userAgent.slice(0, 250));
+  await saveAdminSessionInDb({
+    tokenHash,
+    username,
+    role: 'admin',
+    createdAt: now,
+    expiresAt,
+    userAgent: userAgent.slice(0, 250),
+  });
 
   return rawToken;
 }
 
-export function destroyAdminSession(rawToken: string | undefined): void {
+export async function destroyAdminSession(
+  rawToken: string | undefined
+): Promise<void> {
   if (!rawToken) return;
   try {
     const tokenHash = hashSessionToken(rawToken);
-    db.prepare('delete from admin_sessions where token_hash = ?').run(tokenHash);
+    await deleteAdminSessionFromDb(tokenHash);
   } catch {
     // Ignore invalid session secret edge cases
   }
@@ -223,61 +232,60 @@ function isSameOriginMutation(req: Request): boolean {
     }
   }
 
-  // Non-browser curl/API calls without Origin/Referer still carry valid HttpOnly cookie,
-  // or require custom header if browser-initiated. Allow non-Origin requests with valid cookie.
   return true;
 }
 
-export function requireAdminAuth(
+export async function requireAdminAuth(
   req: Request,
   res: Response,
   next: NextFunction
-): void {
-  if (!isAdminAuthConfigured()) {
-    res.status(503).json({
-      error: 'Admin authentication is not configured on the server.',
-    });
-    return;
-  }
-
-  const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[SERVER_CONFIG.sessionCookieName];
-  if (!rawToken) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
-  }
-
-  const tokenHash = hashSessionToken(rawToken);
-  const row = db
-    .prepare('select * from admin_sessions where token_hash = ?')
-    .get(tokenHash) as
-    | { token_hash: string; username: string; role: string; expires_at: number }
-    | undefined;
-
-  if (!row || row.expires_at <= Date.now()) {
-    if (row) {
-      db.prepare('delete from admin_sessions where token_hash = ?').run(tokenHash);
+): Promise<void> {
+  try {
+    if (!isAdminAuthConfigured()) {
+      res.status(503).json({
+        error:
+          'Admin authentication is not configured in server environment variables.',
+      });
+      return;
     }
-    res.status(401).json({ error: 'Session expired or invalid.' });
-    return;
-  }
 
-  if (row.role !== 'admin') {
-    res.status(403).json({ error: 'Forbidden: admin role required.' });
-    return;
-  }
+    const cookies = parseCookies(req.headers.cookie);
+    const rawToken = cookies[SERVER_CONFIG.sessionCookieName];
+    if (!rawToken) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
 
-  if (!isSameOriginMutation(req)) {
-    res.status(403).json({ error: 'Cross-origin request rejected.' });
-    return;
-  }
+    const tokenHash = hashSessionToken(rawToken);
+    const row = await getAdminSessionFromDb(tokenHash);
 
-  req.admin = {
-    username: row.username,
-    role: 'admin',
-    sessionTokenHash: tokenHash,
-  };
-  next();
+    if (!row || row.expiresAt <= Date.now()) {
+      if (row) {
+        await deleteAdminSessionFromDb(tokenHash);
+      }
+      res.status(401).json({ error: 'Session expired or invalid.' });
+      return;
+    }
+
+    if (row.role !== 'admin') {
+      res.status(403).json({ error: 'Forbidden: admin role required.' });
+      return;
+    }
+
+    if (!isSameOriginMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+
+    req.admin = {
+      username: row.username,
+      role: 'admin',
+      sessionTokenHash: tokenHash,
+    };
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 export function getCookieToken(req: Request): string | undefined {

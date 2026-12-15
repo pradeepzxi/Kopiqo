@@ -11,5 +11,11 @@
     "noUnusedParameters": true,
     "resolveJsonModule": true
   },
-  "include": ["server/**/*.ts", "src/types/kopiqo.ts", "src/lib/pricing.ts", "src/lib/slots.ts"]
+  "include": [
+    "server/**/*.ts",
+    "api/**/*.ts",
+    "src/types/kopiqo.ts",
+    "src/lib/pricing.ts",
+    "src/lib/slots.ts"
+  ]
 }

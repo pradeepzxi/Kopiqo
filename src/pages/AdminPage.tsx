@@ -51,6 +51,10 @@ export function AdminPage({
 }: AdminPageProps) {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [adminUsername, setAdminUsername] = useState<string | null>(null);
+  const [persistence, setPersistence] = useState<{
+    mode: 'supabase' | 'local-file' | 'ephemeral-tmp';
+    persistent: boolean;
+  } | undefined>(undefined);
   const [orders, setOrders] = useState<PrintOrder[]>([]);
   const [activeTab, setActiveTab] = useState<AdminTab>('queue');
 
@@ -74,6 +78,7 @@ export function AdminPage({
         if (cancelled) return;
         if (session.authenticated && session.username) {
           setAdminUsername(session.username);
+          setPersistence(session.persistence);
           await loadAuthenticatedOrders();
         } else {
           setAdminUsername(null);
@@ -89,6 +94,8 @@ export function AdminPage({
 
   const handleLoginSuccess = async (username: string) => {
     setAdminUsername(username);
+    const session = await getAdminSession().catch(() => null);
+    if (session?.persistence) setPersistence(session.persistence);
     await Promise.all([loadAuthenticatedOrders(), onRefreshPublic()]);
   };
 
@@ -252,6 +259,7 @@ export function AdminPage({
             <BackendSchemaPanel
               orders={orders}
               adminUsername={adminUsername}
+              persistence={persistence}
               onClearAllOrders={async () => {
                 await clearAdminOrders();
                 await Promise.all([loadAuthenticatedOrders(), onRefreshPublic()]);
